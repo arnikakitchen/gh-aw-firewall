@@ -52,12 +52,20 @@ sudo awf --allow-domains github.com --log-level debug -- curl https://api.github
 
 ## Installation
 
-### Install Script (Recommended)
+### Install Script
 
 ```bash
-curl -sSL https://raw.githubusercontent.com/github/gh-aw-firewall/main/install.sh | sudo bash
+# Obtain and review install.sh through an independently authenticated channel.
+gh auth status
+export GH_TOKEN="$(gh auth token)"
+sudo --preserve-env=GH_TOKEN bash ./install.sh
+unset GH_TOKEN
 sudo awf --version
 ```
+
+The installer requires a trusted, authenticated `gh` CLI. Do not pipe an
+unauthenticated download into a privileged shell; in CI, use the setup action
+pinned to a reviewed commit.
 
 ### Build from Source
 
@@ -96,7 +104,6 @@ Container Options:
 Advanced Options:
   --ssl-bump                      Enable HTTPS content inspection
   --allow-urls <urls>             URL patterns for SSL Bump (requires --ssl-bump)
-  --enable-chroot                 Enable chroot for host binaries
 
 Debugging Options:
   --log-level <level>             Log level: debug, info, warn, error
@@ -195,11 +202,11 @@ sudo awf --allow-domains github.com \
   -- cat /data/config.json
 ```
 
-### 6. Use Chroot Mode for Host Binaries
+### 6. Use Host Binaries (Chroot Mode is Always On)
 
 ```bash
-# Access host Python, Node, Go, etc.
-sudo awf --enable-chroot --allow-domains api.github.com \
+# Access host Python, Node, Go, etc. (chroot mode is the default)
+sudo awf --allow-domains api.github.com \
   -- python3 -c "import requests; print(requests.get('https://api.github.com').status_code)"
 ```
 
@@ -217,7 +224,7 @@ sudo awf \
 
 ```yaml
 - name: Setup awf
-  uses: github/gh-aw-firewall@main
+  uses: github/gh-aw-firewall@<reviewed-commit-SHA>
 
 - name: Run with firewall
   run: |

@@ -12,7 +12,7 @@ echo "==========================================="
 
 # First, explicitly remove containers by name (handles orphaned containers)
 echo "Removing awf containers by name..."
-docker rm -f awf-squid awf-agent 2>/dev/null || true
+docker rm -f awf-squid awf-agent awf-iptables-init awf-api-proxy awf-cli-proxy awf-cli-proxy-mcpg 2>/dev/null || true
 
 # Cleanup diagnostic test containers
 echo "Stopping docker compose services..."
@@ -50,6 +50,7 @@ docker network prune -f
 # Remove temporary work directories
 echo "Removing temporary work directories..."
 rm -rf /tmp/awf-* || true
+sudo rm -rf /tmp/gh-aw || true
 
 echo "✓ Cleanup complete"
 echo "==========================================="

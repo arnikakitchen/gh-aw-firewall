@@ -8,6 +8,7 @@ on:
     # When adding new workflows, add them to this list to monitor for failures.
     workflows:
       - "Build Verification"
+      - "Chroot Integration Tests"
       - "CI/CD Pipelines and Integration Tests Gap Assessment"
       - "CodeQL"
       - "Container Security Scan"
@@ -16,6 +17,7 @@ on:
       - "Dependency Vulnerability Audit"
       - "Deploy Documentation"
       - "Examples Test"
+      - "Integration Tests"
       - "Issue Duplication Detector"
       - "Issue Monster"
       - "Lint"
@@ -24,7 +26,9 @@ on:
       - "PR Title Check"
       - "Release"
       - "Security Guard"
+      - "Smoke Chroot"
       - "Smoke Claude"
+      - "Smoke Codex"
       - "Smoke Copilot"
       - "Test Coverage"
       - "Test Setup Action"
@@ -38,6 +42,7 @@ on:
 if: ${{ github.event.workflow_run.conclusion == 'failure' }}
 
 permissions:
+  copilot-requests: write
   contents: read
   actions: read
   pull-requests: read
@@ -45,17 +50,23 @@ permissions:
 
 imports:
   - shared/mcp-pagination.md
+  - shared/diagnosis-findings.md
 
 tools:
   github:
     toolsets: [default, actions]
   cache-memory: true
 
+sandbox:
+  agent:
+    id: awf
 network:
   allowed:
     - github
 
 safe-outputs:
+  threat-detection:
+    enabled: false
   create-issue:
     title-prefix: "🏥 CI Failure"
   add-comment:
@@ -82,6 +93,12 @@ You are the CI Failure Doctor. When a workflow fails, investigate the root cause
 3. **Search cache-memory** for similar past failures
 4. **Check for existing issues** that match this failure
 5. **Create an investigation issue** if no duplicate exists
+
+## Canonical Diagnosis Registry (read-only)
+
+`docs/diagnostics/` holds this repository's canonical diagnosis findings. Consult the imported generated findings catalog before writing your analysis and cite any matching finding ID.
+
+You are a **read-only consumer**: cite an existing finding ID, or describe a candidate with its redacted evidence and the smallest read-only probe. Never assert a cause without current-main evidence, never propose a credential-bearing probe or an isolation bypass, and never edit registry records — canonical state changes only through a human-reviewed pull request (see `docs/diagnostics/patterns.md`).
 
 ## Key Patterns for This Repository
 

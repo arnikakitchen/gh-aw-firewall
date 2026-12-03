@@ -1,23 +1,26 @@
 #!/bin/bash
 set -e
 
-# Fix permissions on mounted log directory
-# The directory is mounted from the host and may have wrong ownership
-chown -R proxy:proxy /var/log/squid
-chmod -R 755 /var/log/squid
+# This entrypoint runs as the non-root 'proxy' user (set by USER in Dockerfile).
+# All directory permissions are set at build time or by the host before container start.
 
-# Fix permissions on SSL certificate database if SSL Bump is enabled
-# The database is initialized on the host side by awf, but the permissions
-# need to be fixed for the proxy user inside the container.
+# Verify SSL certificate database permissions if SSL Bump is enabled
 if [ -d "/var/spool/squid_ssl_db" ]; then
-  echo "[squid-entrypoint] SSL Bump mode detected - fixing SSL database permissions..."
-
-  # Fix ownership for Squid (runs as proxy user)
-  chown -R proxy:proxy /var/spool/squid_ssl_db
-  chmod -R 700 /var/spool/squid_ssl_db
-
-  echo "[squid-entrypoint] SSL certificate database ready"
+  echo "[squid-entrypoint] SSL Bump mode detected - SSL database ready"
 fi
 
-# Start Squid
+# Check if IPv6 is available in this container namespace.
+# On Docker daemons with `ipv6: false` (the default on most Linux distros), the kernel
+# sets net.ipv6.conf.all.disable_ipv6=1 inside every container network namespace.
+# Squid treats `http_port [::]:3128` as a FATAL error when IPv6 is unavailable, aborting
+# before opening log files and causing the container to exit(1) immediately.
+# If IPv6 is disabled we strip the dual-stack listener lines so Squid can start normally.
+# The defense-in-depth intent is preserved on runners that do have IPv6 enabled.
+IPV6_DISABLED="$(cat /proc/sys/net/ipv6/conf/all/disable_ipv6 2>/dev/null || echo 1)"
+if [ "$IPV6_DISABLED" = "1" ]; then
+  echo "[squid-entrypoint] IPv6 is disabled in this namespace - removing http_port [::]: listeners to prevent fatal startup error"
+  sed -i '/^http_port \[::\]:/d' /etc/squid/squid.conf
+fi
+
+# Start Squid directly (already running as proxy user via Dockerfile USER directive)
 exec squid -N -d 1

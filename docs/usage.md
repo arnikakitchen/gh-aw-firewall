@@ -6,39 +6,149 @@
 sudo awf [options] -- <command>
 
 Options:
-  --allow-domains <domains>  Comma-separated list of allowed domains (optional)
-                             If not specified, all network access is blocked
-                             Example: github.com,api.github.com,arxiv.org
-  --allow-domains-file <path>  Path to file containing allowed domains
-  --block-domains <domains>    Comma-separated list of blocked domains
-                               Takes precedence over allowed domains
-  --block-domains-file <path>  Path to file containing blocked domains
-  --enable-host-access         Enable access to host services via host.docker.internal
-                               (see "Host Access" section for security implications)
-  --allow-host-ports <ports>   Ports to allow when using --enable-host-access
-                               Example: --allow-host-ports 3000,8080 or 3000-3010
-  --ssl-bump                   Enable SSL Bump for HTTPS content inspection
-  --allow-urls <urls>          Comma-separated list of allowed URL patterns (requires --ssl-bump)
-                               Example: https://github.com/myorg/*
-  --enable-chroot              Enable chroot to /host for running host binaries
-                               (Python, Node, Go, etc.) See chroot-mode.md
+  --config <path>              Path to AWF JSON/YAML config file (use "-" to read from stdin)
+  -d, --allow-domains <domains>  Comma-separated list of allowed domains. Supports wildcards and protocol prefixes:
+                             - github.com: exact domain + subdomains (HTTP & HTTPS)
+                             - *.github.com: any subdomain of github.com
+                             - api-*.example.com: prefix wildcards
+                             - https://secure.com: HTTPS only
+                             - http://legacy.com: HTTP only
+                             - localhost: auto-configure for local testing
+  --allow-domains-file <path>  Path to file containing allowed domains (one per line or
+                               comma-separated, supports # comments)
+  --block-domains <domains>    Comma-separated list of blocked domains (takes precedence over allowed
+                               domains). Supports wildcards.
+  --block-domains-file <path>  Path to file containing blocked domains (one per line or
+                               comma-separated, supports # comments)
   --log-level <level>          Log level: debug, info, warn, error (default: info)
-  --keep-containers            Keep containers running after command exits
+  -k, --keep-containers        Keep containers running after command exits (default: false)
+  --agent-timeout <minutes>    Maximum time in minutes for the agent command to run (default: no limit)
+  --tty                        Allocate a pseudo-TTY for the container (required for interactive
+                               tools like Claude Code) (default: false)
   --work-dir <dir>             Working directory for temporary files
-  --container-workdir <dir>    Working directory inside the container
-  --dns-servers <servers>      Comma-separated list of DNS servers (default: 8.8.8.8,8.8.4.4)
-  --proxy-logs-dir <path>      Directory to save Squid proxy logs to
-  -e, --env <KEY=VALUE>        Additional environment variables (can repeat)
-  --env-all                    Pass all host environment variables to container
-  -v, --mount <path:path>      Volume mount (host_path:container_path[:ro|rw])
-  --tty                        Allocate a pseudo-TTY for interactive tools
-  --build-local                Build containers locally instead of using GHCR images
+  -b, --build-local            Build containers locally instead of using GHCR images (default: false)
   --agent-image <value>        Agent container image (default: "default")
-                               See "Agent Image" section for available options
+                               Presets (pre-built, fast):
+                                 default  - Minimal ubuntu:22.04 (~200MB)
+                                 act      - GitHub Actions parity (~2GB)
+                               Custom base images (requires --build-local):
+                                 ubuntu:XX.XX
+                                 ghcr.io/catthehacker/ubuntu:runner-XX.XX
+                                 ghcr.io/catthehacker/ubuntu:full-XX.XX
   --image-registry <registry>  Container image registry (default: ghcr.io/github/gh-aw-firewall)
   --image-tag <tag>            Container image tag (default: latest)
-  --skip-pull                  Use local images without pulling from registry
-                               (requires images to be pre-downloaded)
+                               Optional digest metadata:
+                                 <tag>,squid=sha256:...,agent=sha256:...,agent-act=sha256:...,api-proxy=sha256:...,cli-proxy=sha256:...
+                                 Supported digest metadata keys: squid, agent, agent-act, api-proxy, cli-proxy
+                                 Image name varies by --agent-image preset:
+                                   default → agent:<tag>
+                                   act     → agent-act:<tag>
+  --skip-pull                  Use local images without pulling from registry (requires images to be
+                                pre-downloaded) (default: false)
+  --docker-host <socket>       Docker socket for AWF's own containers (default: auto-detect from
+                               DOCKER_HOST env). Example: unix:///run/user/1000/docker.sock
+  -e, --env <KEY=VALUE>        Additional environment variables to pass to container (can be
+                                specified multiple times)
+  --env-all                    Pass all host environment variables to container (excludes system vars
+                                like PATH) (default: false)
+  --exclude-env <name>         Exclude a specific environment variable from --env-all passthrough
+                               (can be specified multiple times)
+  --env-file <path>            Read environment variables from a file (KEY=VALUE format, one per line)
+  -v, --mount <host_path:container_path[:ro|rw]>  Volume mount (can be specified multiple times). Format:
+                                host_path:container_path[:ro|rw]
+  --container-workdir <dir>    Working directory inside the container (should match GITHUB_WORKSPACE
+                               for path consistency)
+  --dns-servers <servers>      Comma-separated list of trusted DNS servers. DNS traffic is ONLY
+                               allowed to these servers (default: auto-detected from host resolvers,
+                               falls back to 8.8.8.8,8.8.4.4)
+  --network-subnet <cidr>      IPv4 CIDR for the awf-net Docker network (default: 172.30.0.0/24).
+                               Use when the default collides with the host or cluster network — for
+                               example the OpenShift service CIDR 172.30.0.0/16, whose CoreDNS
+                               ClusterIP 172.30.0.10 is the address AWF assigns to Squid. Accepted
+                               prefix lengths are /16 to /26; the fixed host offsets (.1 gateway,
+                               .10 squid, .20 agent, .30 api-proxy) are preserved in the new block.
+  --upstream-proxy <url>       Upstream (corporate) proxy URL for Squid to chain through.
+                               Auto-detected from host https_proxy/http_proxy if not set.
+  --proxy-logs-dir <path>      Directory to save Squid proxy logs to (writes access.log directly to
+                                this directory)
+  --audit-dir <path>           Directory for firewall audit artifacts (configs, policy manifest,
+                               iptables state)
+  --session-state-dir <path>   Directory to save Copilot CLI session state (events.jsonl, session
+                                data). Writes directly during execution (timeout-safe, predictable
+                                path). Also configurable via AWF_SESSION_STATE_DIR env var.
+  --enable-host-access         Enable access to host services via host.docker.internal. Security
+                               warning: When combined with --allow-domains host.docker.internal,
+                               containers can access ANY service on the host machine. (default: false)
+  --network-isolation          Experimental: enforce egress via Docker network topology (an
+                               internal network with no internet route plus a dual-homed Squid
+                               proxy) instead of host iptables. Requires no sudo / NET_ADMIN, so it
+                               works inside ARC / Kubernetes DinD runners. Host HTTP(S) access uses
+                               Squid; no direct host route is provided. Not yet supported with
+                               --dns-over-https. (default: false)
+  --verify-sbx-egress          Fail before agent startup unless Docker sbx blocks direct
+                               non-proxy HTTPS egress. Requires --container-runtime sbx.
+  --topology-attach <name>     With --network-isolation, attach an externally-launched trusted
+                               container (by name) to the internal network so the agent can reach
+                               it without giving it an egress path. Repeatable. Example:
+                               --topology-attach mcp-gateway --topology-attach difc-proxy
+  --allow-host-ports <ports>   Comma-separated list of ports or port ranges to allow when using
+                                --enable-host-access. By default, only ports 80 and 443 are allowed.
+                                Example: --allow-host-ports 3000 or --allow-host-ports 3000,8080 or
+                                --allow-host-ports 3000-3010,8000-8090
+  --allow-host-service-ports <ports> Comma-separated ports to allow ONLY to host gateway
+                               (for GitHub Actions services). Auto-enables host access.
+                               Example: --allow-host-service-ports 5432,6379
+  --ssl-bump                   Enable SSL Bump for HTTPS content inspection (allows URL path
+                                filtering for HTTPS) (default: false)
+  --allow-urls <urls>          Comma-separated list of allowed URL patterns for HTTPS (requires --ssl-bump).
+                               Supports wildcards: https://github.com/myorg/*
+  --enable-api-proxy           Enable API proxy sidecar for holding authentication credentials.
+                               Deploys a Node.js proxy that injects API keys securely.
+                               Supports OpenAI (Codex) and Anthropic (Claude) APIs. (default: false)
+  --copilot-api-target <host>  Target hostname for Copilot API requests
+                               (default: api.githubcopilot.com)
+  --openai-api-target <host>   Target hostname for OpenAI API requests (default: api.openai.com)
+  --openai-api-base-path <path> Base path prefix for OpenAI API requests
+  --anthropic-api-target <host> Target hostname for Anthropic API requests
+                                (default: api.anthropic.com)
+  --anthropic-api-base-path <path> Base path prefix for Anthropic API requests
+  --gemini-api-target <host>   Target hostname for Gemini API requests
+                               (default: generativelanguage.googleapis.com)
+  --gemini-api-base-path <path> Base path prefix for Gemini API requests
+  --anthropic-auto-cache       Enable Anthropic prompt-cache optimizations in the API proxy
+                               (requires --enable-api-proxy). Injects cache breakpoints on
+                               tools/system/messages, upgrades TTL to 1h, and strips ANSI codes
+                               — typically saves ~90% on Anthropic API input costs. (default: false)
+  --anthropic-cache-tail-ttl <5m|1h>
+                               TTL for the rolling-tail cache breakpoint when
+                               --anthropic-auto-cache is enabled. Use "5m" (default) for fast
+                               interactive sessions, "1h" for long agentic tasks.
+  --rate-limit-rpm <n>         Max requests per minute per provider (requires --enable-api-proxy)
+  --rate-limit-rph <n>         Max requests per hour per provider (requires --enable-api-proxy)
+  --rate-limit-bytes-pm <n>    Max request bytes per minute per provider (requires --enable-api-proxy)
+  --no-rate-limit              Disable rate limiting in the API proxy (requires --enable-api-proxy)
+  --difc-proxy-host <host:port> Connect to an external DIFC proxy (Multi-Cloud Proxy Gateway, "mcpg")
+                               and enable the CLI proxy sidecar for gh command routing
+  --difc-proxy-ca-cert <path>  Path to TLS CA cert written by external DIFC proxy
+  --ruleset-file <path>        YAML rule file for domain allowlisting (repeatable).
+                                Schema: version: 1, rules: [{domain, subdomains}]
+  --dns-over-https [url]       Enable DNS-over-HTTPS via sidecar proxy
+                               (default: https://dns.google/dns-query)
+  --memory-limit <limit>       Memory limit for the agent container (default: 6g)
+                                Examples: 1g, 4g, 512m
+  --pids-limit <limit>         Process/thread ceiling for the agent container (default: 1000)
+                                Increase for JVM-heavy builds (javac, Android manifest
+                                merger) that hit "unable to create native thread" errors
+  --enable-dind                Enable Docker-in-Docker by exposing host Docker socket.
+                               WARNING: allows firewall bypass via docker run (default: false)
+  --docker-host-path-prefix <prefix>  Prefix bind-mount source paths so the Docker daemon can
+                               resolve runner filesystem paths. Required for split
+                               runner/daemon filesystems (e.g. ARC DinD sidecars).
+                               Example: --docker-host-path-prefix /host
+  --enable-dlp                 Enable DLP (Data Loss Prevention) scanning to block credential
+                                exfiltration in outbound request URLs. (default: false)
+  --diagnostic-logs            Collect container logs, exit state, and sanitized config on non-zero
+                               exit. Written to <workDir>/diagnostics/ (or <audit-dir>/diagnostics/)
   -V, --version                Output the version number
   -h, --help                   Display help for command
 
@@ -46,6 +156,13 @@ Arguments:
   command                      Command to execute (wrap in quotes, use -- separator)
 
 Commands:
+  predownload [options]        Pre-download Docker images for offline use or faster startup
+    --image-registry <registry> Container image registry (default: ghcr.io/github/gh-aw-firewall)
+    --image-tag <tag>          Container image tag (default: latest)
+    --agent-image <value>      Agent image preset (default, act) or custom image
+    --enable-api-proxy         Also download the API proxy image
+    --difc-proxy               Also download the CLI proxy image (for --difc-proxy-host)
+
   logs [options]               View and analyze Squid proxy logs
     -f, --follow               Follow log output in real-time (like tail -f)
     --format <format>          Output format: raw, pretty (colorized), json
@@ -60,7 +177,34 @@ Commands:
   logs summary [options]       Generate summary report (markdown by default)
     --format <format>          Output format: json, markdown, pretty
     --source <path>            Path to log directory or "running" for live container
+
+  logs audit [options]         Show firewall audit with policy rule matching
+    --format <format>          Output format: json, markdown, pretty
+    --source <path>            Path to log directory or "running" for live container
+    --rule <id>                Filter to specific rule ID
+    --domain <domain>          Filter to specific domain
+    --decision <decision>      Filter to "allowed" or "denied"
 ```
+
+## Working Directory
+
+`--container-workdir` sets the directory the agent command starts in, using the
+same absolute path as on the host (typically `$GITHUB_WORKSPACE`).
+
+AWF makes sure that directory is actually reachable inside the sandbox: if it is
+not already covered by the workspace mount, a read-only system mount, a
+mounted `$HOME` tool directory, or an explicit `--mount`, AWF bind-mounts it as
+well. This keeps the in-container path identical to the host path, so agents
+that were told where the repository lives can `cd` into it directly instead of
+retrying and re-discovering their context.
+
+Two cases are not auto-mounted, and AWF logs a warning instead (the agent then
+starts in `/`):
+
+- the directory does not exist on the host, and
+- the directory is inside a path AWF deliberately hides from the sandbox
+  (credential directories such as `~/.ssh` or `~/.aws`, and host trees such as
+  `/etc` or `/root`). Use an explicit `--mount` if the agent really needs it.
 
 ## Basic Examples
 
@@ -310,6 +454,59 @@ sudo awf \
 
 When running MCP gateways or other services on your host machine that need to be accessible from inside the firewall, use the `--enable-host-access` flag.
 
+### Host-run Docker Compose frontends
+
+For a Compose stack started on the runner host, prefer attaching its trusted
+frontend container to AWF's internal network over exposing host ports:
+
+```bash
+# Run on the host before AWF; the frontend has container_name: awf-compose-web.
+docker compose -f compose.yml up -d --wait
+awf --network-isolation \
+  --topology-attach awf-compose-web \
+  --allow-domains awf-compose-web \
+  -- 'curl --fail http://awf-compose-web:80'
+docker compose -f compose.yml down
+```
+
+The frontend retains its Compose network and backend connectivity. AWF connects
+only the named container to `awf-net`, then maps that name to its `awf-net` IP
+for both the agent and Squid. Use the container name and **container port**, not
+`localhost`, the Compose service key, or the published host port. The agent's
+loopback is not the host's. Attached peers are trusted: current AWF adds their
+names to `NO_PROXY` and Squid peer allow rules on **any port**, independently of
+`--allow-host-ports`. Do not attach untrusted PR-controlled services or generic
+forward proxies, which could provide an alternate egress path.
+
+See the [Compose + Playwright example](../docs-site/src/content/docs/guides/playwright-testing.md#host-run-docker-compose-stack-topology-attachment)
+for the minimal Compose file, browser test, AWF config, cleanup, and trust-boundary
+guidance. This path requires the stack and AWF to use the same Docker daemon.
+
+### Host-gateway DNS and browser URLs
+
+Squid needs Docker's `host-gateway` mapping to resolve `host.docker.internal`.
+`--enable-host-access` adds `host.docker.internal:host-gateway` to Squid's
+`extra_hosts`; the current CLI also automatically enables host access for an
+exact `host.docker.internal` allowlist entry (including HTTP/HTTPS-prefixed
+forms). Thus the hostname itself is a host-access opt-in, not just a DNS name.
+Squid reads `/etc/hosts` before upstream DNS. If a proxied request fails with
+`503 ERR_DNS_FAIL`, check the effective host-access config and Squid's
+`/etc/hosts` mapping. An upstream DNS server cannot resolve this Docker-only
+name. Specify the host-access intent, domain, and required port explicitly:
+
+```bash
+awf --enable-host-access --allow-host-ports 8080 \
+  --allow-domains host.docker.internal \
+  -- 'curl --fail --noproxy "" --proxy "$HTTP_PROXY" http://host.docker.internal:8080'
+```
+
+In topology mode this is an HTTP/HTTPS **proxy path**, not a direct host route.
+Playwright's browser must use Squid and navigate to
+`http://host.docker.internal:8080`; neither the CLI's `localhost` keyword nor
+`--allow-host-ports` rewrites browser URLs. The host listener must be reachable
+on the gateway interface, not bound only to `127.0.0.1`. Under DinD, the gateway
+is the Docker daemon's host, which may differ from the runner.
+
 ### Enabling Host Access
 
 ```bash
@@ -317,18 +514,19 @@ When running MCP gateways or other services on your host machine that need to be
 sudo awf \
   --enable-host-access \
   --allow-domains host.docker.internal \
-  -- curl http://host.docker.internal:8080
+  --allow-host-ports 8080 \
+  -- 'curl --noproxy "" --proxy "$HTTP_PROXY" http://host.docker.internal:8080'
 ```
 
 ### Security Considerations
 
-> ⚠️ **Security Warning**: When `--enable-host-access` is enabled, containers can currently access ANY port on services running on the host machine via `host.docker.internal`. This includes databases, admin panels, and other sensitive services.
+> ⚠️ **Security Warning**: Host access exposes services reachable on the permitted host ports, including unrelated services on those ports. Treat the host as a trust boundary.
 >
-> **Port restrictions:** Use `--allow-host-ports` to explicitly restrict which ports can be accessed (e.g., `--allow-host-ports 80,443,8080`). A future update will make port restrictions the default behavior.
+> **Port restrictions:** Squid permits ports 80 and 443 by default. `--allow-host-ports` adds ports to Squid's `Safe_ports` for allowlisted destinations; it does not restrict attached peers or create a direct host route in topology mode.
 >
 > Only enable this for trusted workloads like MCP gateways or local testing with Playwright.
 
-**Why opt-in?** By default, `host.docker.internal` hostname resolution is disabled to prevent containers from accessing host services. This is a defense-in-depth measure against malicious code attempting to access local resources.
+**Why opt-in?** By default, `host.docker.internal` hostname resolution is disabled to prevent containers from accessing host services. Passing `--enable-host-access` or an exact host-gateway keyword in the allowlist opts in to this access.
 
 ### Example: MCP Gateway on Host
 
@@ -344,9 +542,31 @@ sudo awf \
   -- 'copilot --mcp-gateway http://host.docker.internal:8080 --prompt "test"'
 ```
 
-**Note:** When `--enable-host-access` is enabled without `--allow-host-ports`, all ports on `host.docker.internal` are currently allowed. Use `--allow-host-ports` to explicitly restrict which ports can be accessed (e.g., `--allow-host-ports 80,443,8080` for web services and an MCP gateway).
+**Note:** Non-standard HTTP/HTTPS host ports require `--allow-host-ports`
+(for example `8080` for an MCP gateway). This proxy configuration does not make
+raw-protocol clients such as `psql` proxy-aware.
 
-> **Security Note:** A future update will change the default behavior to only allow ports 80 and 443 unless `--allow-host-ports` is specified. Explicitly set `--allow-host-ports` now to ensure consistent behavior across versions.
+### Example: GitHub Actions `services:` Container in Strict Mode
+
+`--allow-host-ports` works standalone with `--enable-host-access` in strict
+security mode (the default, without `--legacy-security`/`--network-isolation`
+disabled). Direct raw-protocol access to a GitHub Actions `services:` container
+is not available in strict (`--network-isolation`) mode: the isolated agent has
+no `host.docker.internal` route, and clients such as `psql` cannot use Squid's
+HTTP proxy protocol. Use legacy security or a separately verified tunnel. For
+example, to reach a Postgres service container with legacy security:
+
+```bash
+# GitHub Actions services: postgres:
+#   ports: ["5432:5432"]
+
+awf \
+  --legacy-security \
+  --enable-host-access \
+  --allow-host-ports 5432 \
+  --allow-domains host.docker.internal \
+  -- psql -h host.docker.internal -p 5432 -U postgres -c 'select 1'
+```
 
 ### CONNECT Method on Port 80
 
@@ -400,6 +620,35 @@ SSL Bump requires intercepting HTTPS traffic:
 - Traffic is re-encrypted between proxy and destination
 
 For more details, see [SSL Bump documentation](ssl-bump.md).
+
+## API Proxy Sidecar
+
+The `--enable-api-proxy` flag deploys a Node.js proxy sidecar that securely holds LLM API credentials and automatically injects authentication headers. This keeps API keys isolated from the agent container.
+
+```bash
+# Enable the API proxy sidecar (reads keys from environment)
+sudo awf \
+  --allow-domains api.openai.com,api.anthropic.com \
+  --enable-api-proxy \
+  -- your-agent-command
+```
+
+When enabled, the proxy:
+- Isolates API keys from the agent container (keys never enter the agent environment)
+- Automatically injects Bearer tokens for OpenAI and Anthropic APIs
+- Routes all traffic through Squid to respect domain whitelisting
+
+Rate limiting is available with the API proxy:
+```bash
+sudo awf \
+  --allow-domains api.openai.com \
+  --enable-api-proxy \
+  --rate-limit-rpm 60 \
+  --rate-limit-rph 1000 \
+  -- your-agent-command
+```
+
+For detailed architecture, credential flow, and configuration, see [API Proxy Sidecar](api-proxy-sidecar.md).
 
 ## Agent Image
 
@@ -578,12 +827,16 @@ sudo awf --skip-pull --allow-domains github.com -- your-command
 **Using Specific Versions:**
 ```bash
 # Pre-download specific version
-docker pull ghcr.io/github/gh-aw-firewall/squid:v0.13.0
-docker pull ghcr.io/github/gh-aw-firewall/agent:v0.13.0
+docker pull ghcr.io/github/gh-aw-firewall/squid:latest
+docker pull ghcr.io/github/gh-aw-firewall/agent:latest
 
-# Tag as latest for awf to use
-docker tag ghcr.io/github/gh-aw-firewall/squid:v0.13.0 ghcr.io/github/gh-aw-firewall/squid:latest
-docker tag ghcr.io/github/gh-aw-firewall/agent:v0.13.0 ghcr.io/github/gh-aw-firewall/agent:latest
+# Or pin to a specific version
+docker pull ghcr.io/github/gh-aw-firewall/squid:v0.16.2
+docker pull ghcr.io/github/gh-aw-firewall/agent:v0.16.2
+
+# Tag a specific version as latest for awf to use
+docker tag ghcr.io/github/gh-aw-firewall/squid:v0.16.2 ghcr.io/github/gh-aw-firewall/squid:latest
+docker tag ghcr.io/github/gh-aw-firewall/agent:v0.16.2 ghcr.io/github/gh-aw-firewall/agent:latest
 
 # Use with --skip-pull
 sudo awf --skip-pull --allow-domains github.com -- your-command
@@ -607,19 +860,50 @@ To fix this, remove `--skip-pull` to allow automatic pulling, or pre-download th
 
 ## Chroot Mode
 
-The `--enable-chroot` flag enables transparent access to host binaries (Python, Node.js, Go, etc.) while maintaining network isolation. This is useful for GitHub Actions runners with pre-installed tools.
+AWF always runs in chroot mode, providing transparent access to host binaries (Python, Node.js, Go, etc.) while maintaining network isolation. This is especially useful for GitHub Actions runners with pre-installed tools.
 
 ```bash
-# Run with chroot mode to use host binaries
-sudo awf --enable-chroot --allow-domains api.github.com \
+# Use host binaries with network isolation
+sudo awf --allow-domains api.github.com \
   -- python3 -c "import requests; print(requests.get('https://api.github.com').status_code)"
 
 # Combine with --env-all for environment variables
-sudo awf --enable-chroot --env-all --allow-domains api.github.com \
+sudo awf --env-all --allow-domains api.github.com \
   -- bash -c 'echo "Home: $HOME, User: $USER"'
 ```
 
 For detailed documentation including security considerations, volume mounts, and troubleshooting, see [Chroot Mode](chroot-mode.md).
+
+## Flag Combinations and Constraints
+
+Certain flags have validation constraints that produce errors if violated.
+
+### `--skip-pull` + `--build-local` = Error
+
+These flags are incompatible. `--skip-pull` uses pre-downloaded images without pulling, while `--build-local` builds images from source (which requires pulling base images).
+
+```bash
+# ❌ Error: incompatible flags
+sudo awf --skip-pull --build-local --allow-domains github.com -- your-command
+# Error: --skip-pull cannot be used with --build-local. Building images requires pulling base images from the registry.
+
+# ✅ Correct: use one or the other
+sudo awf --skip-pull --allow-domains github.com -- your-command
+sudo awf --build-local --allow-domains github.com -- your-command
+```
+
+### `--allow-host-ports` requires `--enable-host-access`
+
+The `--allow-host-ports` flag restricts which host ports are accessible, so it only makes sense when host access is enabled.
+
+```bash
+# ❌ Error: missing dependency flag
+sudo awf --allow-host-ports 3000,8080 --allow-domains github.com -- your-command
+# Error: --allow-host-ports requires --enable-host-access to be set
+
+# ✅ Correct: include --enable-host-access
+sudo awf --enable-host-access --allow-host-ports 3000,8080 --allow-domains github.com -- your-command
+```
 
 ## Limitations
 
@@ -674,6 +958,48 @@ sudo awf --allow-domains echo.websocket.events "wscat -c wss://echo.websocket.ev
 # Install tools first or use available ones (curl, git, nodejs, npm)
 sudo awf --allow-domains github.com "npm install -g wscat && wscat -c wss://echo.websocket.events"
 ```
+
+### Workflow-Scope DinD Incompatibility
+
+Setting `DOCKER_HOST` to an external TCP daemon (e.g. a DinD service container) at
+**workflow scope** is incompatible with AWF and will be rejected at startup with an
+error like:
+
+```
+❌ DOCKER_HOST is set to an external daemon (tcp://localhost:2375). AWF requires the
+local Docker daemon (default socket). Workflow-scope DinD is incompatible with AWF's
+network isolation model.
+```
+
+**Why it is incompatible:**
+
+AWF manages its own Docker network (`172.30.0.0/24`) and iptables NAT rules that must
+run on the host runner's network namespace.  When `DOCKER_HOST` points at a DinD TCP
+daemon, `docker compose` routes all container creation through that daemon's isolated
+network namespace, which breaks:
+
+- AWF's fixed subnet routing (the subnet is inside the DinD namespace, unreachable from the runner)
+- The iptables DNAT rules configured by `awf-iptables-init` (they run in the wrong namespace)
+- Port-binding expectations used for container-to-container communication
+
+**Workaround:**
+
+If the agent command itself needs to run Docker, use `--enable-dind` to mount the host
+Docker socket into the agent container rather than configuring DinD at workflow scope:
+
+```bash
+# ✓ Use --enable-dind to allow docker commands inside the agent
+sudo awf --enable-dind --allow-domains registry-1.docker.io -- docker run hello-world
+```
+
+> **⚠️ Security warning:** `--enable-dind` allows the agent to bypass firewall
+> restrictions by spawning containers that are not subject to the firewall's network
+> rules.  Only enable it for trusted workloads that genuinely need Docker access.
+
+> **ARC/DinD (split runner/daemon filesystem):** If you are running AWF on an ARC
+> runner where the runner pod and the Docker daemon have separate filesystems, see
+> [docs/arc-dind.md](arc-dind.md) for the correct configuration using
+> `--docker-host-path-prefix`, `runner.topology: arc-dind`, and sysroot staging.
 
 ## IP-Based Access
 
@@ -734,6 +1060,15 @@ sudo awf \
 - Location: `/tmp/awf-agent-logs-<timestamp>/`
 - View with: `cat /tmp/awf-agent-logs-<timestamp>/*.log`
 
+**Agent Session State:**
+- Contains structured conversation data written by Copilot CLI (e.g., `events.jsonl`)
+- Default location: `/tmp/awf-agent-session-state-<timestamp>/`
+- View with: `cat /tmp/awf-agent-session-state-<timestamp>/events.jsonl`
+- Useful for triage dashboards, benchmarking, and debugging Copilot CLI runs
+- Use `--session-state-dir <path>` (or `AWF_SESSION_STATE_DIR`) to write session state to a
+  predictable path during execution — ideal for artifact upload in GitHub Actions where the
+  runner may time out before cleanup completes
+
 **Squid Logs:**
 - Contains all HTTP/HTTPS traffic (allowed and denied)
 - Location: `/tmp/squid-logs-<timestamp>/`
@@ -748,9 +1083,15 @@ sudo cat /tmp/squid-logs-<timestamp>/access.log
 ```
 
 **How it works:**
-- GitHub Copilot CLI writes to `~/.copilot/logs/`, Squid writes to `/var/log/squid/`
-- Volume mounts map these to `${workDir}/agent-logs/` and `${workDir}/squid-logs/`
-- Before cleanup, logs are automatically moved to `/tmp/awf-agent-logs-<timestamp>/` and `/tmp/squid-logs-<timestamp>/` (if they exist)
+- GitHub Copilot CLI writes to `~/.copilot/logs/` and `~/.copilot/session-state/`; Squid writes to `/var/log/squid/`
+- Volume mounts map container paths to:
+  - `${workDir}/agent-logs/` → `~/.copilot/logs/`
+  - `${workDir}/agent-session-state/` → `~/.copilot/session-state/`
+  - `${workDir}/squid-logs/` → `/var/log/squid/`
+- Before cleanup, non-empty directories are automatically moved to timestamped `/tmp` paths:
+  - `/tmp/awf-agent-logs-<timestamp>/`
+  - `/tmp/awf-agent-session-state-<timestamp>/`
+  - `/tmp/squid-logs-<timestamp>/`
 - Empty log directories are not preserved (avoids cluttering /tmp)
 
 ### Keep Containers for Inspection
@@ -944,6 +1285,32 @@ awf logs summary >> $GITHUB_STEP_SUMMARY
 ```
 
 This creates a collapsible summary in your GitHub Actions workflow output showing all allowed and blocked domains.
+
+### Using `awf logs audit` (Policy Rule Matching)
+
+Enrich firewall logs with policy rule matching to see which specific rule caused each allow/deny decision. Requires a `policy-manifest.json` generated alongside the log files (available when using `--audit-dir`):
+
+```bash
+# Pretty terminal output (default)
+awf logs audit
+
+# JSON format for scripting
+awf logs audit --format json
+
+# Markdown format (for GitHub Actions step summaries)
+awf logs audit --format markdown
+
+# Filter by rule ID
+awf logs audit --rule domain-allowlist
+
+# Filter by domain
+awf logs audit --domain github.com
+
+# Show only denied requests
+awf logs audit --decision denied
+```
+
+> **Note**: `awf logs audit` requires a `policy-manifest.json` file. Run awf with `--audit-dir <path>` to generate audit artifacts, then point `--source` at that directory.
 
 ### Manual Log Queries
 

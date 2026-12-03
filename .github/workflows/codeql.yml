@@ -5,6 +5,8 @@ on:
     branches: [main]
   pull_request:
     branches: [main]
+    paths-ignore:
+      - '.github/workflows/release.yml'
   schedule:
     # Run at 00:00 UTC every Monday
     - cron: '0 0 * * 1'
@@ -25,17 +27,18 @@ jobs:
       fail-fast: false
       matrix:
         # Only analyze languages that exist in this repository
-        # Note: Python files found in node_modules should not trigger Python analysis
-        language: ['javascript-typescript', 'actions']
+        language: ['javascript-typescript', 'actions', 'python']
         include:
           - language: javascript-typescript
             build-mode: none
           - language: actions
             build-mode: none
+          - language: python
+            build-mode: none
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v4
 
       - name: Initialize CodeQL
         uses: github/codeql-action/init@f68537f3d8a6955880f700730943f8a754454193 # v4

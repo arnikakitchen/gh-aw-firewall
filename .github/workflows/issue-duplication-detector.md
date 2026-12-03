@@ -4,22 +4,87 @@ on:
   issues:
     types: [opened]
   workflow_dispatch:
+    inputs:
+      issue_number:
+        description: Issue number to analyze
+        required: true
+        type: number
 permissions:
+  copilot-requests: write
   contents: read
   issues: read
 imports:
   - shared/mcp-pagination.md
+sandbox:
+  agent:
+    id: awf
 tools:
   github:
-    toolsets: [issues, repos, search]
+    toolsets: [issues, search]
   cache-memory:
     key: issue-duplication-detector
   bash:
-    - "*"
+    - cat
 safe-outputs:
+  threat-detection:
+    enabled: false
   add-comment:
     max: 1
+    target: "*"
+model: router
 timeout-minutes: 10
+steps:
+  - name: Fetch issue and cached signatures
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      ISSUE_NUMBER: ${{ github.event.issue.number || inputs.issue_number }}
+      REPOSITORY: ${{ github.repository }}
+    run: |
+      set -euo pipefail
+      mkdir -p /tmp/gh-aw/agent
+      gh issue view "$ISSUE_NUMBER" --repo "$REPOSITORY" \
+        --json number,title,body,labels,createdAt \
+        > /tmp/gh-aw/agent/new-issue.json
+
+      cache=/tmp/gh-aw/cache-memory/issues.json
+      if [ -s "$cache" ]; then
+        cp "$cache" /tmp/gh-aw/agent/cached-issues.json
+      else
+        printf '[]\n' > /tmp/gh-aw/agent/cached-issues.json
+      fi
+
+      issue=/tmp/gh-aw/agent/new-issue.json
+      mkdir -p "$(dirname "$cache")"
+      [ -s "$cache" ] || printf '[]\n' > "$cache"
+      jq -s '
+        (.[0] | if type == "array" then .
+          elif (.issues | type) == "array" then .issues
+          else [] end) as $cached
+        | .[1] as $issue
+        | ($cached | map(select(
+            ((.number // .issue_number) | tostring) != ($issue.number | tostring)
+          )))
+          + [$issue | {
+            number,
+            title,
+            key_phrases: (
+              [((.title // "") + " " + (.body // ""))
+                | ascii_downcase
+                | scan("[a-z0-9][a-z0-9_-]{3,}")
+                | select(. as $word
+                  | ["about", "after", "also", "been", "could", "from", "have",
+                     "into", "issue", "just", "more", "other", "should", "some",
+                     "than", "that", "their", "there", "these", "they", "this",
+                     "those", "through", "using", "very", "what", "when", "where",
+                     "which", "while", "will", "with", "would"]
+                  | index($word) == null)]
+              | unique | .[0:30]
+            ),
+            created_at: .createdAt
+          }]
+        | .[-100:]
+      ' "$cache" "$issue" > "$cache.tmp"
+      mv "$cache.tmp" "$cache"
 ---
 
 # Issue Duplication Detector
@@ -28,27 +93,19 @@ You are an AI agent that detects potentially duplicate issues in this repository
 
 ## Your Task
 
-When a new issue is opened, analyze it to determine if it might be a duplicate of an existing issue.
+When a new issue is opened, determine whether it might duplicate an existing issue.
 
-1. **Load cached issue data**: Use the cache-memory MCP server to retrieve previously stored issue signatures from `/tmp/gh-aw/cache-memory/`. The cache contains JSON data with issue numbers, titles, and key phrases.
+1. **Read the prepared data** with bash:
+   - `/tmp/gh-aw/agent/new-issue.json` contains the new issue's number, title, body, labels, and creation time.
+   - `/tmp/gh-aw/agent/cached-issues.json` contains up to 100 previously cached issue signatures, or `[]` on a cold start.
 
-2. **Fetch the new issue**: Get the details of issue #${{ github.event.issue.number }} in repository ${{ github.repository }}.
-
-3. **Compare with existing issues**:
+2. **Compare with cached issues**:
    - Compare the new issue's title and body against cached issue data
    - Look for similar titles (considering typos, rephrasing, synonyms)
    - Look for similar problem descriptions in the body
    - Consider keyword overlap and semantic similarity
 
-4. **Search for potential duplicates**: If the cache is empty or you need more context, use GitHub search to find issues with similar keywords:
-   - Search for issues with similar titles or key terms
-   - Focus on open issues first, then consider recently closed ones
-   - Use `perPage: 10` initially to avoid token limits, paginate if needed
-
-5. **Update the cache**: Store the new issue's signature in the cache-memory for future comparisons:
-   - Save to `/tmp/gh-aw/cache-memory/issues.json`
-   - Include: issue number, title, key phrases extracted from body, creation date
-   - Keep the cache size manageable (store last 100 issues max)
+3. **Search for potential duplicates**: Always use GitHub search to find up to 10 open issues with similar key terms in `${{ github.repository }}`. Consider recently closed issues when relevant. Do not list all open issues.
 
 ## Duplicate Detection Criteria
 
@@ -61,6 +118,7 @@ Consider an issue a potential duplicate if ANY of these conditions are met:
 ## Output Behavior
 
 **If duplicates are found**: Add a helpful comment to the new issue:
+- Set `item_number` to the `number` from `/tmp/gh-aw/agent/new-issue.json`, including for manual workflow runs.
 - List the potential duplicate issues with links
 - Briefly explain why they appear similar
 - Be polite and acknowledge this is automated detection
@@ -68,23 +126,10 @@ Consider an issue a potential duplicate if ANY of these conditions are met:
 
 **If no duplicates found**: Do not add a comment. Use the noop safe-output.
 
-## Example Comment Format
-
-```
-👋 Hello! I noticed this issue might be related to existing issues:
-
-- #123 - Similar title about [topic]
-- #456 - Describes the same error message
-
-If one of these addresses your concern, please consider closing this issue as a duplicate. Otherwise, feel free to clarify how your issue differs!
-
-*This is an automated message from the issue duplication detector.*
-```
-
 ## Guidelines
 
 - Be conservative: Only flag issues that are clearly similar
 - Provide value: Don't spam with low-confidence matches
 - Be helpful: Always explain why issues appear related
-- Respect the cache: Keep stored data minimal and relevant
-- Use pagination: Always use `perPage` parameter when listing/searching issues
+- Explain that detection is automated and suggest reviewing linked issues
+- Respect the cached signatures and specify a result limit for every search

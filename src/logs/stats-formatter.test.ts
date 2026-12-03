@@ -2,19 +2,16 @@
  * Tests for stats-formatter module
  */
 
-import {
-  formatStatsJson,
-  formatStatsMarkdown,
-  formatStatsPretty,
-  formatStats,
-} from './stats-formatter';
+import chalk from 'chalk';
+import { formatStats } from './stats-formatter';
 import { AggregatedStats, DomainStats } from './log-aggregator';
+import { RuleStats } from './audit-enricher';
 
 describe('stats-formatter', () => {
-  describe('formatStatsJson', () => {
+  describe('formatStats (json)', () => {
     it('should format empty stats as JSON', () => {
       const stats = createEmptyStats();
-      const output = formatStatsJson(stats);
+      const output = formatStats(stats, 'json');
       const parsed = JSON.parse(output);
 
       expect(parsed.totalRequests).toBe(0);
@@ -25,9 +22,22 @@ describe('stats-formatter', () => {
       expect(parsed.byDomain).toEqual({});
     });
 
+    it('should include startup diagnostics in JSON', () => {
+      const stats = createEmptyStats();
+      stats.startupDiagnostics = [{
+        timestamp: '2026-09-02T12:45:57.000Z',
+        phase: 'startup',
+        message: 'Refusing to use symlink as bind mountpoint: /usr/local/bin/npm',
+      }];
+
+      const parsed = JSON.parse(formatStats(stats, 'json'));
+
+      expect(parsed.startupDiagnostics).toEqual(stats.startupDiagnostics);
+    });
+
     it('should format stats with domains as JSON', () => {
       const stats = createSampleStats();
-      const output = formatStatsJson(stats);
+      const output = formatStats(stats, 'json');
       const parsed = JSON.parse(output);
 
       expect(parsed.totalRequests).toBe(10);
@@ -48,7 +58,7 @@ describe('stats-formatter', () => {
 
     it('should include time range in JSON output', () => {
       const stats = createSampleStats();
-      const output = formatStatsJson(stats);
+      const output = formatStats(stats, 'json');
       const parsed = JSON.parse(output);
 
       expect(parsed.timeRange).toEqual({
@@ -58,10 +68,10 @@ describe('stats-formatter', () => {
     });
   });
 
-  describe('formatStatsMarkdown', () => {
+  describe('formatStats (markdown)', () => {
     it('should format empty stats as markdown', () => {
       const stats = createEmptyStats();
-      const output = formatStatsMarkdown(stats);
+      const output = formatStats(stats, 'markdown');
 
       expect(output).toContain('<summary>Firewall Activity</summary>');
       expect(output).toContain('0 requests');
@@ -70,9 +80,23 @@ describe('stats-formatter', () => {
       expect(output).toContain('0 unique domains');
     });
 
+    it('should surface startup diagnostics in markdown when no access log entries exist', () => {
+      const stats = createEmptyStats();
+      stats.startupDiagnostics = [{
+        timestamp: '2026-09-02T12:45:57.000Z',
+        phase: 'startup',
+        message: 'Refusing to use symlink as bind mountpoint: /usr/local/bin/npm',
+      }];
+
+      const output = formatStats(stats, 'markdown');
+
+      expect(output).toContain('AWF startup diagnostics were captured');
+      expect(output).toContain('startup: Refusing to use symlink as bind mountpoint: /usr/local/bin/npm');
+    });
+
     it('should format stats with domains as markdown', () => {
       const stats = createSampleStats();
-      const output = formatStatsMarkdown(stats);
+      const output = formatStats(stats, 'markdown');
 
       expect(output).toContain('<summary>Firewall Activity</summary>');
       expect(output).toContain('10 requests');
@@ -86,7 +110,7 @@ describe('stats-formatter', () => {
 
     it('should use collapsible details section with title in summary', () => {
       const stats = createSampleStats();
-      const output = formatStatsMarkdown(stats);
+      const output = formatStats(stats, 'markdown');
 
       expect(output).toContain('<details>');
       expect(output).toContain('<summary>Firewall Activity</summary>');
@@ -110,7 +134,7 @@ describe('stats-formatter', () => {
       stats.totalRequests = 3;
       stats.uniqueDomains = 2;
 
-      const output = formatStatsMarkdown(stats);
+      const output = formatStats(stats, 'markdown');
 
       expect(output).toContain('github.com');
       expect(output).not.toContain('| - |');
@@ -121,26 +145,40 @@ describe('stats-formatter', () => {
       singleRequestStats.totalRequests = 1;
       singleRequestStats.uniqueDomains = 1;
 
-      const output = formatStatsMarkdown(singleRequestStats);
+      const output = formatStats(singleRequestStats, 'markdown');
 
       expect(output).toContain('1 request |');
       expect(output).toContain('1 unique domain');
     });
   });
 
-  describe('formatStatsPretty', () => {
+  describe('formatStats (pretty)', () => {
     it('should format empty stats for terminal', () => {
       const stats = createEmptyStats();
-      const output = formatStatsPretty(stats, false);
+      const output = formatStats(stats, 'pretty', false);
 
       expect(output).toContain('Firewall Statistics');
       expect(output).toContain('Total Requests:  0');
       expect(output).toContain('Unique Domains:  0');
     });
 
+    it('should surface startup diagnostics in pretty output', () => {
+      const stats = createEmptyStats();
+      stats.startupDiagnostics = [{
+        timestamp: '2026-09-02T12:45:57.000Z',
+        phase: 'startup',
+        message: 'Refusing to use symlink as bind mountpoint: /usr/local/bin/npm',
+      }];
+
+      const output = formatStats(stats, 'pretty', false);
+
+      expect(output).toContain('Startup Diagnostics:');
+      expect(output).toContain('startup: Refusing to use symlink as bind mountpoint: /usr/local/bin/npm');
+    });
+
     it('should format stats with percentages', () => {
       const stats = createSampleStats();
-      const output = formatStatsPretty(stats, false);
+      const output = formatStats(stats, 'pretty', false);
 
       expect(output).toContain('Total Requests:  10');
       expect(output).toContain('Allowed:         8 (80.0%)');
@@ -149,7 +187,7 @@ describe('stats-formatter', () => {
 
     it('should include domain breakdown', () => {
       const stats = createSampleStats();
-      const output = formatStatsPretty(stats, false);
+      const output = formatStats(stats, 'pretty', false);
 
       expect(output).toContain('Domains:');
       expect(output).toContain('github.com');
@@ -160,16 +198,27 @@ describe('stats-formatter', () => {
 
     it('should include time range when available', () => {
       const stats = createSampleStats();
-      const output = formatStatsPretty(stats, false);
+      const output = formatStats(stats, 'pretty', false);
 
       expect(output).toContain('Time Range:');
     });
 
     it('should work with colorize enabled', () => {
       const stats = createSampleStats();
-      // Just verify it doesn't throw with colorize enabled
-      const output = formatStatsPretty(stats, true);
-      expect(output).toBeTruthy();
+      const originalLevel = chalk.level;
+      chalk.level = 1; // force ANSI output even when stdout is not a TTY
+      try {
+        const ESC = String.fromCharCode(27);
+        const colored = formatStats(stats, 'pretty', true);
+        const plain = formatStats(stats, 'pretty', false);
+
+        expect(plain).not.toContain('\u001b[');
+        expect(colored).toContain('\u001b[');
+        // Colorizing must not alter the text content, only add escape codes
+        expect(colored.replace(new RegExp(`${ESC}\\[[0-9;]*m`, 'g'), '')).toBe(plain);
+      } finally {
+        chalk.level = originalLevel;
+      }
     });
   });
 
@@ -245,3 +294,51 @@ function createSampleStats(): AggregatedStats {
     timeRange: { start: 1000, end: 2000 },
   };
 }
+
+describe('byRule stats in formatters', () => {
+  const ruleStats: RuleStats[] = [
+    { ruleId: 'allow-both-plain', description: 'Allow domains', action: 'allow', hits: 8 },
+    { ruleId: 'deny-default', description: 'Default deny', action: 'deny', hits: 2 },
+  ];
+
+  function statsWithRules(): AggregatedStats {
+    return { ...createSampleStats(), byRule: ruleStats };
+  }
+
+  it('should include byRule in JSON output', () => {
+    const output = formatStats(statsWithRules(), 'json');
+    const parsed = JSON.parse(output);
+    expect(parsed.byRule).toBeDefined();
+    expect(parsed.byRule).toHaveLength(2);
+    expect(parsed.byRule[0].ruleId).toBe('allow-both-plain');
+  });
+
+  it('should not include byRule in JSON when absent', () => {
+    const output = formatStats(createSampleStats(), 'json');
+    const parsed = JSON.parse(output);
+    expect(parsed.byRule).toBeUndefined();
+  });
+
+  it('should include Policy Rules section in markdown', () => {
+    const output = formatStats(statsWithRules(), 'markdown');
+    expect(output).toContain('Policy Rules');
+    expect(output).toContain('allow-both-plain');
+    expect(output).toContain('deny-default');
+  });
+
+  it('should not include Policy Rules in markdown when absent', () => {
+    const output = formatStats(createSampleStats(), 'markdown');
+    expect(output).not.toContain('Policy Rules');
+  });
+
+  it('should include Policy Rules in pretty output', () => {
+    const output = formatStats(statsWithRules(), 'pretty', false);
+    expect(output).toContain('Policy Rules');
+    expect(output).toContain('allow-both-plain');
+  });
+
+  it('should not include Policy Rules in pretty when absent', () => {
+    const output = formatStats(createSampleStats(), 'pretty', false);
+    expect(output).not.toContain('Policy Rules');
+  });
+});

@@ -1,25 +1,29 @@
 /**
- * Shared helper functions for log commands (stats and summary)
+ * Shared helper functions for log commands (stats, summary, audit)
  */
 
+import * as fs from 'fs';
+import * as path from 'path';
 import { logger } from '../logger';
-import type { LogSource } from '../types';
+import type { LogSource, LogStatsFormat, PolicyManifest } from '../types';
 import {
   discoverLogSources,
   selectMostRecent,
   validateSource,
 } from '../logs/log-discovery';
-import { loadAndAggregate } from '../logs/log-aggregator';
+import { loadAndAggregate, loadAllLogs, isSkippableLogEntry } from '../logs/log-aggregator';
 import type { AggregatedStats } from '../logs/log-aggregator';
+import { enrichWithPolicyRules, computeRuleStats } from '../logs/audit-enricher';
+import { formatStats } from '../logs/stats-formatter';
 
 /**
  * Options for determining which logs to show (based on log level)
  */
-export interface LoggingOptions {
+interface LoggingOptions {
   /** The output format being used */
-  format: string;
+  format: LogStatsFormat;
   /** Callback to determine if info logs should be shown */
-  shouldLog: (format: string) => boolean;
+  shouldLog: (format: LogStatsFormat) => boolean;
 }
 
 /**
@@ -27,12 +31,12 @@ export interface LoggingOptions {
  * Handles validation, error messages, and optional logging.
  *
  * @param sourceOption - User-specified source path or "running", or undefined for auto-discovery
- * @param loggingOptions - Options controlling when to emit log messages
+ * @param loggingOptions - Options controlling when to emit log messages; when omitted, info messages are always emitted
  * @returns Selected log source
  */
 export async function discoverAndSelectSource(
   sourceOption: string | undefined,
-  loggingOptions: LoggingOptions
+  loggingOptions?: LoggingOptions
 ): Promise<LogSource> {
   // Discover log sources
   const sources = await discoverLogSources();
@@ -64,7 +68,8 @@ export async function discoverAndSelectSource(
     source = selected;
 
     // Log which source we're using (conditionally based on format)
-    if (loggingOptions.shouldLog(loggingOptions.format)) {
+    const shouldEmitInfo = !loggingOptions || loggingOptions.shouldLog(loggingOptions.format);
+    if (shouldEmitInfo) {
       if (source.type === 'running') {
         logger.info(`Using live logs from running container: ${source.containerName}`);
       } else {
@@ -80,18 +85,98 @@ export async function discoverAndSelectSource(
 }
 
 /**
+ * Attempts to find a policy-manifest.json near a log source path.
+ * Returns null if not found.
+ */
+export function findPolicyManifestForSource(source: LogSource): PolicyManifest | null {
+  if (source.type === 'running' || !source.path) return null;
+
+  const candidates = [
+    path.join(source.path, 'policy-manifest.json'),
+    path.join(source.path, '..', 'audit', 'policy-manifest.json'),
+    source.path.replace(/squid-logs-/, 'awf-audit-').replace(/\/?$/, '/policy-manifest.json'),
+  ];
+
+  // AWF_AUDIT_DIR is a fallback, not priority — prefer manifests co-located with
+  // the selected log source to avoid cross-run mismatch
+  const auditDirEnv = process.env.AWF_AUDIT_DIR;
+  if (auditDirEnv) {
+    candidates.push(path.join(auditDirEnv, 'policy-manifest.json'));
+  }
+
+  for (const candidate of candidates) {
+    try {
+      if (fs.existsSync(candidate)) {
+        const content = fs.readFileSync(candidate, 'utf-8');
+        return JSON.parse(content) as PolicyManifest;
+      }
+    } catch {
+      // Skip
+    }
+  }
+
+  return null;
+}
+
+/**
  * Loads and aggregates logs from a source, handling errors gracefully.
+ * Automatically enriches with policy rule stats when a manifest is available.
  *
  * @param source - Log source to load from
  * @returns Aggregated statistics
  */
-export async function loadLogsWithErrorHandling(
+async function loadLogsWithErrorHandling(
   source: LogSource
 ): Promise<AggregatedStats> {
   try {
-    return await loadAndAggregate(source);
+    // Read the policy manifest first so topology peers can be passed to the
+    // aggregator. This suppresses spurious denied-domain entries for peers with
+    // dots in their name (e.g. mcp.gateway-01) that the single-label heuristic
+    // cannot detect.
+    const manifest = findPolicyManifestForSource(source);
+    const knownTopologyPeers = manifest && Array.isArray(manifest.topologyPeers) && manifest.topologyPeers.length > 0
+      ? new Set(manifest.topologyPeers.map(p => p.toLowerCase()))
+      : undefined;
+
+    const stats = await loadAndAggregate(source, knownTopologyPeers, manifest?.networkSubnet);
+
+    // Enrich with policy rule stats when a manifest is available
+    if (manifest) {
+      const entries = (await loadAllLogs(source)).filter(entry => !isSkippableLogEntry(entry));
+      const enriched = enrichWithPolicyRules(entries, manifest);
+      stats.byRule = computeRuleStats(enriched, manifest);
+      logger.debug('Enriched stats with policy rule matching');
+    }
+
+    return stats;
   } catch (error) {
     logger.error(`Failed to load logs: ${error instanceof Error ? error.message : error}`);
     process.exit(1);
   }
+}
+
+/**
+ * Shared output pipeline for `logs stats` and `logs summary`.
+ *
+ * Discovers the log source, loads and aggregates the logs, formats them, and
+ * prints the result. Each command passes only the `shouldLog` predicate that
+ * controls whether informational source-selection messages are emitted.
+ *
+ * @param options - Command options containing `format` and optional `source`
+ * @param shouldLog - Returns true when info-level log messages should be shown
+ */
+export async function runLogsCommand(
+  options: { format: LogStatsFormat; source?: string },
+  shouldLog: (format: LogStatsFormat) => boolean
+): Promise<void> {
+  const source = await discoverAndSelectSource(options.source, {
+    format: options.format,
+    shouldLog,
+  });
+
+  const stats = await loadLogsWithErrorHandling(source);
+
+  const colorize = !!(process.stdout.isTTY && options.format === 'pretty');
+  const output = formatStats(stats, options.format, colorize);
+  console.log(output);
 }

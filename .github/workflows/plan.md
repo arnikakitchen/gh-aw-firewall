@@ -6,15 +6,21 @@ on:
     name: plan
     events: [issue_comment, discussion_comment]
 permissions:
+  copilot-requests: write
   contents: read
   discussions: read
   issues: read
   pull-requests: read
 engine: copilot
+sandbox:
+  agent:
+    id: awf
 tools:
   github:
     toolsets: [default, discussions]
 safe-outputs:
+  threat-detection:
+    enabled: false
   create-issue:
     title-prefix: "[plan] "
     labels: [plan, ai-generated]
@@ -36,7 +42,7 @@ You are an expert planning assistant for GitHub Copilot agents. Your task is to 
 - **Comment Content**: 
 
 <comment>
-${{ needs.activation.outputs.text }}
+${{ steps.sanitized.outputs.text }}
 </comment>
 
 ## Your Mission

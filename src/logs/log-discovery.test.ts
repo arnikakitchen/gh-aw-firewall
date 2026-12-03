@@ -8,10 +8,10 @@ import * as os from 'os';
 import {
   discoverLogSources,
   selectMostRecent,
-  isContainerRunning,
   validateSource,
   listLogSources,
 } from './log-discovery';
+import { logDiscoveryTestHelpers } from './log-discovery.test-utils';
 import execa from 'execa';
 import { glob } from 'glob';
 import { LogSource } from '../types';
@@ -20,14 +20,8 @@ import { LogSource } from '../types';
 jest.mock('execa');
 jest.mock('glob');
 jest.mock('fs');
-jest.mock('../logger', () => ({
-  logger: {
-    debug: jest.fn(),
-    info: jest.fn(),
-    warn: jest.fn(),
-    error: jest.fn(),
-  },
-}));
+// eslint-disable-next-line @typescript-eslint/no-require-imports
+jest.mock('../logger', () => require('../test-helpers/mock-logger.test-utils').loggerMockFactory());
 
 const mockedExeca = execa as jest.MockedFunction<typeof execa>;
 const mockedGlob = glob as jest.MockedFunction<typeof glob>;
@@ -48,7 +42,7 @@ describe('log-discovery', () => {
     it('should return true when container is running', async () => {
       mockedExeca.mockResolvedValue({ stdout: 'awf-squid', stderr: '' } as never);
 
-      const result = await isContainerRunning('awf-squid');
+      const result = await logDiscoveryTestHelpers.isContainerRunning('awf-squid');
 
       expect(result).toBe(true);
       expect(mockedExeca).toHaveBeenCalledWith('docker', [
@@ -63,7 +57,7 @@ describe('log-discovery', () => {
     it('should return false when container is not running', async () => {
       mockedExeca.mockResolvedValue({ stdout: '', stderr: '' } as never);
 
-      const result = await isContainerRunning('awf-squid');
+      const result = await logDiscoveryTestHelpers.isContainerRunning('awf-squid');
 
       expect(result).toBe(false);
     });
@@ -71,7 +65,7 @@ describe('log-discovery', () => {
     it('should return false when container name does not match exactly', async () => {
       mockedExeca.mockResolvedValue({ stdout: 'awf-squid-old', stderr: '' } as never);
 
-      const result = await isContainerRunning('awf-squid');
+      const result = await logDiscoveryTestHelpers.isContainerRunning('awf-squid');
 
       expect(result).toBe(false);
     });
@@ -79,7 +73,7 @@ describe('log-discovery', () => {
     it('should return false when docker command fails', async () => {
       mockedExeca.mockRejectedValue(new Error('Docker not available'));
 
-      const result = await isContainerRunning('awf-squid');
+      const result = await logDiscoveryTestHelpers.isContainerRunning('awf-squid');
 
       expect(result).toBe(false);
     });
@@ -127,6 +121,18 @@ describe('log-discovery', () => {
       expect(sources).toEqual([]);
     });
 
+    it('should include preserved /tmp logs with startup diagnostics and no access.log', async () => {
+      const logDir = path.join(os.tmpdir(), 'squid-logs-1234567890');
+      const startupDiagnosticPath = path.join(logDir, 'awf-startup-error.json');
+
+      mockedGlob.mockResolvedValue([logDir]);
+      mockedFs.existsSync.mockImplementation((p) => p === startupDiagnosticPath);
+
+      const sources = await discoverLogSources();
+
+      expect(sources.some((s) => s.type === 'preserved' && s.path === logDir)).toBe(true);
+    });
+
     it('should skip directories with invalid timestamps', async () => {
       const logDir = path.join(os.tmpdir(), 'squid-logs-invalid');
 
@@ -165,6 +171,19 @@ describe('log-discovery', () => {
       const sources = await discoverLogSources();
 
       // Should use logsDir directly (not squid-logs subdir)
+      expect(sources.some((s) => s.path === logsDir)).toBe(true);
+    });
+
+    it('should include AWF_LOGS_DIR when only startup diagnostics exist', async () => {
+      const logsDir = '/custom/proxy-logs';
+      const startupDiagnosticPath = path.join(logsDir, 'awf-startup-error.json');
+
+      process.env.AWF_LOGS_DIR = logsDir;
+      mockedFs.existsSync.mockImplementation((p) => p === startupDiagnosticPath);
+      mockedFs.statSync.mockReturnValue({ mtimeMs: Date.now() } as fs.Stats);
+
+      const sources = await discoverLogSources();
+
       expect(sources.some((s) => s.path === logsDir)).toBe(true);
     });
 
@@ -272,8 +291,25 @@ describe('log-discovery', () => {
       mockedFs.statSync.mockReturnValue({ isDirectory: () => true, isFile: () => false } as fs.Stats);
 
       await expect(validateSource(logDir)).rejects.toThrow(
-        `Directory does not contain access.log: ${logDir}`
+        `Directory does not contain access.log or AWF startup diagnostics: ${logDir}`
       );
+    });
+
+    it('should validate directory path containing startup diagnostics', async () => {
+      const logDir = '/tmp/squid-logs-startup-failure';
+      const startupDiagnosticPath = path.join(logDir, 'awf-startup-error.json');
+
+      mockedFs.existsSync.mockImplementation((p) => {
+        return p === logDir || p === startupDiagnosticPath;
+      });
+      mockedFs.statSync.mockReturnValue({ isDirectory: () => true, isFile: () => false } as fs.Stats);
+
+      const result = await validateSource(logDir);
+
+      expect(result).toEqual({
+        type: 'preserved',
+        path: logDir,
+      });
     });
 
     it('should validate file path by returning parent directory', async () => {

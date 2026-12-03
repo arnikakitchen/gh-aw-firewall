@@ -4,7 +4,7 @@ TypeScript-based integration tests for the awf (Agentic Workflow Firewall) CLI.
 
 ## Overview
 
-This directory contains comprehensive integration tests that verify firewall behavior across multiple scenarios. Currently includes **17 integration test files** covering:
+This directory contains comprehensive integration tests that verify firewall behavior across multiple scenarios, including:
 
 ### Core Functionality
 - **Basic Firewall Functionality** (`basic-firewall.test.ts`) - Domain whitelisting, subdomain matching, exit code propagation
@@ -23,6 +23,7 @@ This directory contains comprehensive integration tests that verify firewall beh
 - **DNS Servers** (`dns-servers.test.ts`) - DNS server configuration and resolution
 - **Environment Variables** (`environment-variables.test.ts`) - Environment variable passing
 - **Volume Mounts** (`volume-mounts.test.ts`) - Volume mount configuration
+- **Sudo secure_path** (`sudo-secure-path.test.ts`) - $GITHUB_PATH recovery across the `sudo -E awf` boundary
 
 ### Protocol & Network
 - **Protocol Support** (`protocol-support.test.ts`) - HTTP/HTTPS, HTTP/2, IPv4/IPv6
@@ -33,9 +34,29 @@ This directory contains comprehensive integration tests that verify firewall beh
 - **Log Commands** (`log-commands.test.ts`) - Log parsing and analysis
 
 ### Integration Testing
+- **CLI Proxy** (`cli-proxy.test.ts`) - gh wrapper routing, token isolation, and opt-in approved-integrity live regression coverage
+- **Model Routing** (`model-routing.test.ts`) - Router health, capabilities, classifier, and route endpoints from the API-proxy network, and router OpenTelemetry export to a test collector on the internal routing network
 - **Claude Code** (`claude-code.test.ts`) - Claude Code CLI integration
 - **No Docker** (`no-docker.test.ts`) - Docker-in-Docker removal verification
 - **Docker Warning** (`docker-warning.test.ts`) - Docker command warning messages
+
+The model-routing smoke exercises the router's live planning API through the
+API-proxy container and prints a `MODEL_ROUTING_SMOKE` record with the router
+version and selected fixture choice. It also maps `AWF_ROUTER_OTEL_*` settings
+to the router as AWF does, and checks with a test-only OTLP/HTTP protobuf
+collector that router spans are children of the caller's spans, that both
+signals arrive, that disabled signals stay off, and that a failing collector
+doesn't affect routing. Set `ROUTER_IMAGE` to test a prebuilt router image;
+otherwise compose builds `containers/router`. The pinned API-proxy image, used
+only as a Node.js runtime, is amd64-only; on hosts without amd64 emulation, set
+`ROUTING_TEST_API_PROXY_IMAGE` to a multi-arch API-proxy image. The GitHub Actions workflow
+`.github/workflows/test-model-routing.yml` also runs AWF on Linux with routing
+enabled, restricts routing to one known Copilot model, and validates a live
+Copilot inference response, and that the API proxy's router-call spans join
+the workflow trace with the same selection as the routing record. It runs on routing-related pushes to `main`,
+weekly, and via `workflow_dispatch` on `main` only. It deliberately
+does not run on pull requests because it uses `copilot-requests: write` and
+performs a real inference with the workflow token.
 
 ## Smoke Tests
 
@@ -54,9 +75,10 @@ These smoke tests use the locally built firewall and validate:
 
 ```
 tests/
-├── integration/              # Integration test suites (17 files)
+├── integration/              # Integration test suites
 │   ├── basic-firewall.test.ts
 │   ├── blocked-domains.test.ts
+│   ├── cli-proxy.test.ts
 │   ├── claude-code.test.ts
 │   ├── container-workdir.test.ts
 │   ├── dns-servers.test.ts
@@ -123,6 +145,14 @@ npm test:unit
 
 ```bash
 npm run test:integration
+```
+
+### Run the CLI proxy approved-integrity live regression
+
+This opt-in regression requires a running external DIFC proxy plus a GitHub token supplied via `GITHUB_TOKEN` or `GH_TOKEN`.
+
+```bash
+AWF_RUN_APPROVED_DIFC_PROXY_TESTS=1 sudo -E npm run test:integration -- cli-proxy
 ```
 
 ### Run Specific Test Suite
@@ -267,7 +297,7 @@ Key considerations:
 
 The project uses TypeScript-based integration tests that run in CI via `.github/workflows/test-coverage.yml`:
 
-**Integration test files (17 total):**
+**Selected integration test files:**
 | Category | Test File | Description |
 |----------|-----------|-------------|
 | Core | `basic-firewall.test.ts` | Domain whitelisting, connectivity |
@@ -277,9 +307,11 @@ The project uses TypeScript-based integration tests that run in CI via `.github/
 | Domains | `wildcard-patterns.test.ts` | Wildcard matching |
 | Security | `network-security.test.ts` | Capability restrictions, SSRF |
 | Security | `robustness.test.ts` | Edge cases, bypass prevention |
+| Integration | `cli-proxy.test.ts` | CLI proxy sidecar coverage, including opt-in approved-integrity gh api array regression |
 | Config | `dns-servers.test.ts` | DNS configuration |
 | Config | `environment-variables.test.ts` | Environment variables |
 | Config | `volume-mounts.test.ts` | Volume mounts |
+| Config | `sudo-secure-path.test.ts` | $GITHUB_PATH recovery under sudo `secure_path` |
 | Protocol | `protocol-support.test.ts` | HTTP/HTTPS, HTTP/2 |
 | Protocol | `git-operations.test.ts` | Git over HTTPS |
 | Errors | `error-handling.test.ts` | Error scenarios |

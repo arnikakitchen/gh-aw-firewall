@@ -8,6 +8,26 @@ This protects against exfiltration via `/proc/self/environ` inspection while all
 
 ## Configuration
 
+### Debug Logging
+
+By default, the library operates **silently** with no output to stderr. To enable debug logging, set the `AWF_ONE_SHOT_TOKEN_DEBUG` environment variable:
+
+```bash
+# Enable debug logging
+export AWF_ONE_SHOT_TOKEN_DEBUG=1
+# or
+export AWF_ONE_SHOT_TOKEN_DEBUG=true
+
+# Run your command with the library preloaded
+LD_PRELOAD=/usr/local/lib/one-shot-token.so ./your-program
+```
+
+**Important notes:**
+- Debug logging is **off by default** to reduce noise in production environments
+- When enabled, the library logs initialization messages and token access events to stderr
+- The `AWF_ONE_SHOT_TOKEN_DEBUG` variable is never cached or cleared (prevents infinite recursion)
+- Set to `"1"` or `"true"` (case-insensitive) to enable debug logging
+
 ### Default Protected Tokens
 
 By default, the library protects these token variables:
@@ -26,10 +46,14 @@ By default, the library protects these token variables:
 
 **Anthropic/Claude:**
 - `ANTHROPIC_API_KEY`
+- `ANTHROPIC_AUTH_TOKEN`
 - `CLAUDE_API_KEY`
 
 **Codex:**
 - `CODEX_API_KEY`
+
+**Copilot BYOK provider:**
+- `COPILOT_PROVIDER_API_KEY`
 
 ### Custom Token List
 
@@ -150,30 +174,59 @@ exec capsh --drop=$CAPS_TO_DROP -- -c "exec gosu awfuser $COMMAND"
 
 In chroot mode, the library must be accessible from within the chroot (host filesystem). The entrypoint:
 
-1. Copies the library from container to `/host/tmp/awf-lib/one-shot-token.so`
-2. Sets `LD_PRELOAD=/tmp/awf-lib/one-shot-token.so` inside the chroot
+1. Copies the library from container to `/host/run/awf-lib/one-shot-token.so`
+2. Sets `LD_PRELOAD=/run/awf-lib/one-shot-token.so` inside the chroot
 3. Cleans up the library on exit
 
 ## Building
 
 ### In Docker (automatic)
 
-The Dockerfile compiles the library during image build:
+The Dockerfile compiles the library during image build with hardened flags:
 
 ```dockerfile
-RUN gcc -shared -fPIC -O2 -Wall \
+RUN gcc -shared -fPIC -fvisibility=hidden -O2 -Wall -s \
+    -U_FORTIFY_SOURCE -D_FORTIFY_SOURCE=0 \
     -o /usr/local/lib/one-shot-token.so \
     /tmp/one-shot-token.c \
-    -ldl -lpthread
+    -ldl -lpthread && \
+    strip --strip-unneeded /usr/local/lib/one-shot-token.so
 ```
 
+The `-U_FORTIFY_SOURCE -D_FORTIFY_SOURCE=0` flags disable glibc's fortified I/O
+wrappers (e.g. `__fprintf_chk`), which avoids that specific missing-symbol
+failure on musl-based hosts such as Alpine Linux (used by ARC self-hosted
+runners). Loading may still depend on host compatibility (for example,
+`gcompat` availability), and without these flags the dynamic linker can fail
+with `symbol not found: __fprintf_chk`.
+
 ### Locally (for testing)
+
+Requires Rust toolchain (install via [rustup](https://rustup.rs/)):
 
 ```bash
 ./build.sh
 ```
 
-This produces `one-shot-token.so` in the current directory.
+This builds `target/release/libone_shot_token.so` and creates a symlink `one-shot-token.so` for backwards compatibility.
+
+### Binary Hardening
+
+The build applies several hardening measures to reduce reconnaissance value:
+
+- **XOR-obfuscated token names**: Default token names are stored as XOR-encoded byte arrays
+  and decoded at runtime. This prevents extraction via `strings` or `objdump -s -j .rodata`.
+- **Hidden symbol visibility**: `-fvisibility=hidden` hides all internal symbols by default.
+  Only `getenv` and `secure_getenv` are exported (required for LD_PRELOAD interposition).
+- **Stripped binary**: `-s` flag and `strip --strip-unneeded` remove the symbol table,
+  debug sections, and build metadata.
+
+To regenerate the obfuscated byte arrays after changing default token names:
+
+```bash
+./encode-tokens.sh
+# Paste the output into one-shot-token.c, replacing the OBFUSCATED_DEFAULTS section
+```
 
 ## Testing
 
@@ -202,18 +255,22 @@ EOF
 # Compile the test program
 gcc -o test_getenv test_getenv.c
 
-# Test with the one-shot token library preloaded
+# Test with the one-shot token library preloaded (with debug logging)
 export GITHUB_TOKEN="test-token-12345"
+export AWF_ONE_SHOT_TOKEN_DEBUG=1
 LD_PRELOAD=./one-shot-token.so ./test_getenv
 ```
 
-Expected output:
+Expected output (with debug logging enabled):
 ```
 [one-shot-token] Initialized with 11 default token(s)
-[one-shot-token] Token GITHUB_TOKEN accessed and cached (value: test...)
+[one-shot-token] Token GITHUB_TOKEN accessed and cached (length: 16)
+[one-shot-token] INFO: Token GITHUB_TOKEN cleared from process environment
 First read: test-token-12345
 Second read: test-token-12345
 ```
+
+**Note:** Without `AWF_ONE_SHOT_TOKEN_DEBUG=1`, the library operates silently with no stderr output.
 
 ### Custom Token Test
 
@@ -221,8 +278,9 @@ Second read: test-token-12345
 # Build the library
 ./build.sh
 
-# Test with custom tokens
+# Test with custom tokens (with debug logging)
 export AWF_ONE_SHOT_TOKENS="MY_API_KEY,SECRET_TOKEN"
+export AWF_ONE_SHOT_TOKEN_DEBUG=1
 export MY_API_KEY="secret-value-123"
 export SECRET_TOKEN="another-secret"
 
@@ -234,13 +292,15 @@ LD_PRELOAD=./one-shot-token.so bash -c '
 '
 ```
 
-Expected output:
+Expected output (with debug logging enabled):
 ```
 [one-shot-token] Initialized with 2 custom token(s) from AWF_ONE_SHOT_TOKENS
-[one-shot-token] Token MY_API_KEY accessed and cached (value: secr...)
+[one-shot-token] Token MY_API_KEY accessed and cached (length: 16)
+[one-shot-token] INFO: Token MY_API_KEY cleared from process environment
 First MY_API_KEY: secret-value-123
 Second MY_API_KEY: secret-value-123
-[one-shot-token] Token SECRET_TOKEN accessed and cached (value: anot...)
+[one-shot-token] Token SECRET_TOKEN accessed and cached (length: 14)
+[one-shot-token] INFO: Token SECRET_TOKEN cleared from process environment
 First SECRET_TOKEN: another-secret
 Second SECRET_TOKEN: another-secret
 ```
@@ -250,15 +310,19 @@ Second SECRET_TOKEN: another-secret
 When using the library with AWF (Agentic Workflow Firewall):
 
 ```bash
-# Use default tokens
+# Use default tokens (silent mode)
 sudo awf --allow-domains github.com -- your-command
 
-# Use custom tokens
+# Use custom tokens with debug logging
 export AWF_ONE_SHOT_TOKENS="MY_TOKEN,CUSTOM_API_KEY"
+export AWF_ONE_SHOT_TOKEN_DEBUG=1
 sudo -E awf --allow-domains github.com -- your-command
 ```
 
-Note: The `AWF_ONE_SHOT_TOKENS` variable must be exported before running `awf` so it's available when the library initializes.
+**Important notes:**
+- The `AWF_ONE_SHOT_TOKENS` variable must be exported before running `awf` so it's available when the library initializes
+- Set `AWF_ONE_SHOT_TOKEN_DEBUG=1` to enable debug logging; otherwise the library operates silently
+- Use `sudo -E` to preserve environment variables when running with sudo
 
 ## Security Considerations
 
@@ -274,6 +338,20 @@ Note: The `AWF_ONE_SHOT_TOKENS` variable must be exported before running `awf` s
 - **In-process getenv() calls**: Since values are cached, any code in the same process can still call `getenv()` and get the cached token
 - **Static linking**: Programs statically linked with libc bypass LD_PRELOAD
 - **Direct syscalls**: Code that reads `/proc/self/environ` directly (without getenv) bypasses this protection
+- **Task-level /proc exposure**: `/proc/PID/task/TID/environ` may still expose tokens even after `unsetenv()`. The library checks and logs warnings about this exposure.
+
+### Environment Verification
+
+After calling `unsetenv()` to clear tokens, the library automatically verifies whether the token was successfully removed by directly checking the process's environment pointer. This works correctly in both regular and chroot modes.
+
+**Log messages:**
+- `INFO: Token <name> cleared from process environment` - Token successfully cleared (✓ secure)
+- `WARNING: Token <name> still exposed in process environment` - Token still visible (⚠ security concern)
+- `INFO: Token <name> cleared (environ is null)` - Environment pointer is null
+
+This verification runs automatically after `unsetenv()` on first access to each sensitive token and helps identify potential security issues with environment exposure.
+
+**Note on chroot mode:** The verification uses the process's `environ` pointer directly rather than reading from `/proc/self/environ`. This is necessary because in chroot mode, `/proc` may be bind-mounted from the host and show stale environment data.
 
 ### Defense in Depth
 
@@ -285,12 +363,13 @@ This library is one layer in AWF's security model:
 
 ## Limitations
 
-- **x86_64 Linux only**: The library is compiled for x86_64 Ubuntu
-- **glibc programs only**: Programs using musl libc or statically linked programs are not affected
+- **Linux only**: The library is compiled for Linux (x86_64 and potentially other architectures via Rust cross-compilation)
+- **glibc programs only**: Programs using musl libc or statically linked programs are not affected by the interception (they do not load the library); AWF degrades gracefully by falling back to tokens remaining in the environment
 - **Single process**: Child processes inherit the LD_PRELOAD but have their own token state and cache (each starts fresh)
 
 ## Files
 
-- `one-shot-token.c` - Library source code
-- `build.sh` - Local build script
+- `one-shot-token.c` - Library source code (token names are XOR-obfuscated)
+- `build.sh` - Local build script (includes hardening flags and verification)
+- `encode-tokens.sh` - Generates XOR-encoded byte arrays for default token names
 - `README.md` - This documentation

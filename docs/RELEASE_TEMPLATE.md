@@ -29,31 +29,62 @@ Everything below the `---` separator becomes the release notes.
 
 ## Installation
 
-### One-Line Installer (Recommended)
+### Installer
 
-**Linux (x64) with automatic SHA verification:**
+The installer verifies GitHub release provenance and requires a trusted,
+authenticated `gh` CLI. Obtain and review `install.sh` through an independently
+authenticated channel before running it; never pipe an unauthenticated download
+into a privileged shell. After authenticating `gh`, explicitly preserve its
+token across `sudo`:
+
 ```bash
-curl -sSL https://raw.githubusercontent.com/{{REPOSITORY}}/main/install.sh | sudo bash
+gh auth status
+export GH_TOKEN="$(gh auth token)"
+sudo --preserve-env=GH_TOKEN bash ./install.sh {{VERSION}}
+unset GH_TOKEN
 ```
 
 This installer:
-- Downloads the latest release binary
-- Verifies SHA256 checksum against `checksums.txt`
-- Validates the file is a valid ELF executable
+- Automatically detects your OS (Linux or macOS) and architecture (x86_64/aarch64/arm64)
+- Verifies the signed release identity and GitHub artifact attestations before installation
+- Verifies the release checksum and downloaded payload
+- Validates the file is a valid executable (ELF on Linux, Mach-O on macOS)
 - Installs to `/usr/local/bin/awf`
 
 ### Manual Binary Installation (Alternative)
 
 **Linux (x64):**
 ```bash
-# Download binary and checksums
 curl -fL https://github.com/{{REPOSITORY}}/releases/download/{{VERSION}}/awf-linux-x64 -o awf
 curl -fL https://github.com/{{REPOSITORY}}/releases/download/{{VERSION}}/checksums.txt -o checksums.txt
-
-# Verify checksum
 sha256sum -c checksums.txt --ignore-missing
+chmod +x awf
+sudo mv awf /usr/local/bin/
+```
 
-# Install
+**Linux (ARM64):**
+```bash
+curl -fL https://github.com/{{REPOSITORY}}/releases/download/{{VERSION}}/awf-linux-arm64 -o awf
+curl -fL https://github.com/{{REPOSITORY}}/releases/download/{{VERSION}}/checksums.txt -o checksums.txt
+sha256sum -c checksums.txt --ignore-missing
+chmod +x awf
+sudo mv awf /usr/local/bin/
+```
+
+**macOS (Apple Silicon / ARM64):**
+```bash
+curl -fL https://github.com/{{REPOSITORY}}/releases/download/{{VERSION}}/awf-darwin-arm64 -o awf
+curl -fL https://github.com/{{REPOSITORY}}/releases/download/{{VERSION}}/checksums.txt -o checksums.txt
+shasum -a 256 -c checksums.txt --ignore-missing
+chmod +x awf
+sudo mv awf /usr/local/bin/
+```
+
+**macOS (Intel / x64):**
+```bash
+curl -fL https://github.com/{{REPOSITORY}}/releases/download/{{VERSION}}/awf-darwin-x64 -o awf
+curl -fL https://github.com/{{REPOSITORY}}/releases/download/{{VERSION}}/checksums.txt -o checksums.txt
+shasum -a 256 -c checksums.txt --ignore-missing
 chmod +x awf
 sudo mv awf /usr/local/bin/
 ```

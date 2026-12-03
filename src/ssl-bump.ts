@@ -5,7 +5,8 @@
  * for Squid SSL Bump mode, which enables URL path filtering for HTTPS traffic.
  *
  * Security considerations:
- * - CA key is stored only in workDir (tmpfs-backed in container)
+ * - CA key is stored in tmpfs (memory-only) when possible, never hitting disk
+ * - Keys are securely wiped (overwritten with random data) before deletion
  * - Certificate is valid for 1 day only
  * - Private key is never logged
  * - CA is unique per session
@@ -15,18 +16,10 @@ import * as fs from 'fs';
 import * as path from 'path';
 import execa from 'execa';
 import { logger } from './logger';
+import { chownRecursive, mountSslTmpfs } from './ssl-key-storage';
 
-/**
- * Configuration for SSL Bump CA generation
- */
-export interface SslBumpConfig {
-  /** Working directory to store CA files */
-  workDir: string;
-  /** Common name for the CA certificate (default: 'AWF Session CA') */
-  commonName?: string;
-  /** Validity period in days (default: 1) */
-  validityDays?: number;
-}
+// Re-export key-storage utilities so existing callers don't break
+export { unmountSslTmpfs, cleanupSslKeyMaterial } from './ssl-key-storage';
 
 /**
  * Result of CA generation containing paths to certificate files
@@ -50,13 +43,20 @@ export interface CaFiles {
  * @returns Paths to generated CA files
  * @throws Error if OpenSSL commands fail
  */
-export async function generateSessionCa(config: SslBumpConfig): Promise<CaFiles> {
+export async function generateSessionCa(config: { workDir: string; commonName?: string; validityDays?: number }): Promise<CaFiles> {
   const { workDir, commonName = 'AWF Session CA', validityDays = 1 } = config;
 
-  // Create ssl directory in workDir
+  // Create ssl directory in workDir, backed by tmpfs when possible
+  // Use recursive:true which is a no-op if the directory already exists (avoids TOCTOU)
   const sslDir = path.join(workDir, 'ssl');
-  if (!fs.existsSync(sslDir)) {
-    fs.mkdirSync(sslDir, { recursive: true, mode: 0o700 });
+  fs.mkdirSync(sslDir, { recursive: true, mode: 0o700 });
+
+  // Attempt to mount tmpfs so keys never touch disk
+  const usingTmpfs = await mountSslTmpfs(sslDir);
+  if (usingTmpfs) {
+    logger.info('SSL keys stored in memory-only filesystem (tmpfs)');
+  } else {
+    logger.debug('SSL keys stored on disk (tmpfs mount not available)');
   }
 
   const certPath = path.join(sslDir, 'ca-cert.pem');
@@ -133,24 +133,33 @@ export async function initSslDb(workDir: string): Promise<string> {
   const indexPath = path.join(sslDbPath, 'index.txt');
   const sizePath = path.join(sslDbPath, 'size');
 
-  // Create the database structure
-  if (!fs.existsSync(sslDbPath)) {
-    fs.mkdirSync(sslDbPath, { recursive: true, mode: 0o700 });
-  }
+  // Create the database structure (recursive:true is a no-op if dir exists, avoids TOCTOU)
+  fs.mkdirSync(sslDbPath, { recursive: true, mode: 0o700 });
 
   // Create certs subdirectory
-  if (!fs.existsSync(certsPath)) {
-    fs.mkdirSync(certsPath, { mode: 0o700 });
+  fs.mkdirSync(certsPath, { recursive: true, mode: 0o700 });
+
+  // Create index.txt atomically — 'wx' flag (O_WRONLY|O_CREAT|O_EXCL) fails if file exists
+  try {
+    fs.writeFileSync(indexPath, '', { mode: 0o600, flag: 'wx' });
+  } catch (err: unknown) {
+    if ((err as NodeJS.ErrnoException).code !== 'EEXIST') throw err;
   }
 
-  // Create index.txt (empty file for certificate index)
-  if (!fs.existsSync(indexPath)) {
-    fs.writeFileSync(indexPath, '', { mode: 0o600 });
+  // Create size file atomically
+  try {
+    fs.writeFileSync(sizePath, '0\n', { mode: 0o600, flag: 'wx' });
+  } catch (err: unknown) {
+    if ((err as NodeJS.ErrnoException).code !== 'EEXIST') throw err;
   }
 
-  // Create size file (tracks current DB size, starts at 0)
-  if (!fs.existsSync(sizePath)) {
-    fs.writeFileSync(sizePath, '0\n', { mode: 0o600 });
+  // Chown to proxy user (uid=13, gid=13) so the non-root Squid container can access it
+  // Gracefully skip if not running as root (e.g., in unit tests)
+  try {
+    chownRecursive(sslDbPath, 13, 13);
+  } catch (err: unknown) {
+    if ((err as NodeJS.ErrnoException).code !== 'EPERM') throw err;
+    logger.debug('Skipping SSL db chown (not running as root)');
   }
 
   logger.debug(`SSL certificate database initialized at: ${sslDbPath}`);
@@ -169,51 +178,4 @@ export async function isOpenSslAvailable(): Promise<boolean> {
   } catch {
     return false;
   }
-}
-
-/**
- * Regex pattern for matching URL path characters.
- * Uses character class instead of .* to prevent catastrophic backtracking (ReDoS).
- * Matches any non-whitespace character, which is appropriate for URL paths.
- */
-const URL_CHAR_PATTERN = '[^\\s]*';
-
-/**
- * Parses URL patterns for SSL Bump ACL rules
- *
- * Converts user-friendly URL patterns into Squid url_regex ACL patterns.
- *
- * Examples:
- * - `https://github.com/myorg/*` → `^https://github\.com/myorg/[^\s]*`
- * - `https://api.example.com/v1/users` → `^https://api\.example\.com/v1/users$`
- *
- * @param patterns - Array of URL patterns (can include wildcards)
- * @returns Array of regex patterns for Squid url_regex ACL
- */
-export function parseUrlPatterns(patterns: string[]): string[] {
-  return patterns.map(pattern => {
-    // Remove trailing slash for consistency
-    let p = pattern.replace(/\/$/, '');
-
-    // Preserve existing .* patterns by using a placeholder before escaping
-    const WILDCARD_PLACEHOLDER = '\x00WILDCARD\x00';
-    p = p.replace(/\.\*/g, WILDCARD_PLACEHOLDER);
-
-    // Escape regex special characters except *
-    p = p.replace(/[.+?^${}()|[\]\\]/g, '\\$&');
-
-    // Convert * wildcards to safe pattern (prevents ReDoS)
-    p = p.replace(/\*/g, URL_CHAR_PATTERN);
-
-    // Restore preserved patterns from placeholder
-    p = p.replace(new RegExp(WILDCARD_PLACEHOLDER, 'g'), URL_CHAR_PATTERN);
-
-    // Anchor the pattern
-    // If pattern ends with the URL char pattern (from wildcard), don't add end anchor
-    if (p.endsWith(URL_CHAR_PATTERN)) {
-      return `^${p}`;
-    }
-    // For exact matches, add end anchor
-    return `^${p}$`;
-  });
 }

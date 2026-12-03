@@ -1,19 +1,27 @@
 #!/bin/bash
-# Example: Using GitHub Copilot CLI with the firewall
+# Example: Using GitHub Copilot CLI with the firewall and API proxy
 #
-# This example shows how to run GitHub Copilot CLI through the firewall.
-# Copilot requires access to several GitHub domains.
+# This example shows how to run GitHub Copilot CLI through the firewall
+# with credential isolation via the API proxy sidecar.
 #
 # Prerequisites:
 # - GitHub Copilot CLI installed: npm install -g @github/copilot
-# - GITHUB_TOKEN environment variable set
+# - COPILOT_GITHUB_TOKEN environment variable set (for API proxy)
+# - GITHUB_TOKEN environment variable set (for GitHub API access)
 #
 # Usage: sudo -E ./examples/github-copilot.sh
 
 set -e
 
-echo "=== AWF GitHub Copilot CLI Example ==="
+echo "=== AWF GitHub Copilot CLI Example (with API Proxy) ==="
 echo ""
+
+# Check for Copilot credential (COPILOT_GITHUB_TOKEN)
+if [ -z "$COPILOT_GITHUB_TOKEN" ]; then
+  echo "Error: COPILOT_GITHUB_TOKEN is not set"
+  echo "Set it with: export COPILOT_GITHUB_TOKEN='your_github_token'"
+  exit 1
+fi
 
 # Check for GITHUB_TOKEN
 if [ -z "$GITHUB_TOKEN" ]; then
@@ -22,18 +30,24 @@ if [ -z "$GITHUB_TOKEN" ]; then
   exit 1
 fi
 
-echo "Running GitHub Copilot CLI through the firewall..."
+# Enable one-shot-token debug logging
+export AWF_ONE_SHOT_TOKEN_DEBUG=1
+
+echo "Running GitHub Copilot CLI with API proxy and debug logging enabled..."
 echo ""
 
-# Run Copilot CLI with required domains
-# Use sudo -E to preserve environment variables (especially GITHUB_TOKEN)
+# Run Copilot CLI with API proxy enabled
+# Use sudo -E to preserve environment variables (COPILOT_GITHUB_TOKEN, GITHUB_TOKEN, AWF_ONE_SHOT_TOKEN_DEBUG)
+# The api-proxy sidecar holds the real Copilot credential and injects it into requests.
 # Required domains:
+# - api.githubcopilot.com: Copilot API endpoint (proxied via api-proxy)
 # - github.com: GitHub API access
 # - api.github.com: GitHub REST API
-# - api.enterprise.githubcopilot.com: Copilot API endpoint
 # - registry.npmjs.org: NPM package registry (for npx)
 sudo -E awf \
-  --allow-domains github.com,api.github.com,api.enterprise.githubcopilot.com,registry.npmjs.org \
+  --enable-api-proxy \
+  --allow-domains api.githubcopilot.com,github.com,api.github.com,registry.npmjs.org \
+  --log-level debug \
   -- 'npx @github/copilot --prompt "What is 2+2?" --no-mcp'
 
 echo ""

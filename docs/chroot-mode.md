@@ -1,19 +1,10 @@
-# Chroot Mode (`--enable-chroot`)
+# Chroot Mode
 
 ## Overview
 
-The `--enable-chroot` flag enables **transparent host binary execution** within the firewall's network isolation. When enabled, user commands run inside a `chroot /host` jail, making the host filesystem appear as the root filesystem. This allows commands to use host-installed binaries (Python, Node.js, Go, etc.) with their normal paths, while all network traffic remains controlled by the firewall.
+AWF always runs in **chroot mode**, providing **transparent host binary execution** within the firewall's network isolation. User commands run inside a `chroot /host` jail, making the host filesystem appear as the root filesystem. This allows commands to use host-installed binaries (Python, Node.js, Go, etc.) with their normal paths, while all network traffic remains controlled by the firewall.
 
 **Key insight**: Chroot changes the filesystem view, not network isolation. The agent sees the host filesystem as `/`, but iptables rules still redirect all HTTP/HTTPS traffic through Squid.
-
-## When to Use Chroot Mode
-
-| Scenario | Recommended Mode |
-|----------|------------------|
-| GitHub Actions runner with pre-installed tools | `--enable-chroot` |
-| Minimal container + host binaries | `--enable-chroot` |
-| Self-contained container with all tools | Default (no chroot) |
-| Need container-specific tool versions | Default (no chroot) |
 
 **Primary use case**: Running AI agents on GitHub Actions runners where Python, Node.js, Go, and other tools are pre-installed. Instead of bundling everything in the container, use the host's tooling directly.
 
@@ -90,15 +81,16 @@ As of v0.13.13, chroot mode mounts a fresh container-scoped procfs at `/host/pro
 - Static bind mounts of `/proc/self` always resolve to the parent shell, not the current process
 
 **How it works:**
-1. Before chroot, the entrypoint mounts a fresh procfs: `mount -t proc -o nosuid,nodev,noexec proc /host/proc`
+1. Before chroot, the entrypoint mounts a fresh procfs: `mount -t proc -o nosuid,nodev,noexec,hidepid=2 proc /host/proc`
 2. This requires `CAP_SYS_ADMIN` capability, which is granted during container startup
 3. The procfs is container-scoped, showing only container processes (not host processes)
 4. `CAP_SYS_ADMIN` is dropped via capsh before executing user commands
+5. The command script writes the user command directly (not wrapped in an extra `bash -c` layer), ensuring runtimes see their own binary via `/proc/self/exe` instead of `/bin/bash`
 
 **Security implications:**
 - The mounted procfs only exposes container processes, not host processes
 - Mount operation completes before user code runs (capability dropped)
-- procfs is mounted with security restrictions: `nosuid,nodev,noexec`
+- procfs is mounted with security restrictions: `nosuid,nodev,noexec,hidepid=2` (`hidepid=2` hides `/proc/<pid>` entries owned by other users, including root-owned PID 1; same-UID processes remain visible subject to normal permissions)
 - User code cannot unmount or remount (no `CAP_SYS_ADMIN`, umount blocked in seccomp)
 
 **Backwards compatibility:**
@@ -112,20 +104,20 @@ As of v0.13.13, chroot mode mounts a fresh container-scoped procfs at `/host/pro
 
 ```bash
 # Run a command using host binaries
-sudo awf --enable-chroot --allow-domains api.github.com \
+sudo awf --allow-domains api.github.com \
   -- python3 -c "import requests; print(requests.get('https://api.github.com').status_code)"
 
 # Run with environment variable passthrough
-sudo awf --enable-chroot --env-all --allow-domains api.github.com \
+sudo awf --env-all --allow-domains api.github.com \
   -- curl https://api.github.com
 ```
 
 ### Combined with --env-all
 
-The `--env-all` flag complements `--enable-chroot` by passing host environment variables:
+The `--env-all` flag passes host environment variables:
 
 ```bash
-sudo awf --enable-chroot --env-all --allow-domains api.github.com \
+sudo awf --env-all --allow-domains api.github.com \
   -- bash -c 'echo "Home: $HOME, User: $USER"'
 ```
 
@@ -167,7 +159,6 @@ For GitHub Actions workflows, ensure GOROOT is captured after `actions/setup-go`
     GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
   run: |
     sudo -E npx awf \
-      --enable-chroot \
       --env-all \
       --allow-domains api.github.com,github.com \
       -- copilot -p "Review this PR" --allow-tool github
@@ -177,7 +168,7 @@ For GitHub Actions workflows, ensure GOROOT is captured after `actions/setup-go`
 
 In chroot mode, selective paths are mounted for security instead of the entire filesystem:
 
-### Read-Only Mounts (System Binaries)
+### Policy-Backed Read-Only Mounts (System Binaries)
 
 | Host Path | Container Path | Purpose |
 |-----------|----------------|---------|
@@ -187,26 +178,76 @@ In chroot mode, selective paths are mounted for security instead of the entire f
 | `/lib` | `/host/lib:ro` | Shared libraries |
 | `/lib64` | `/host/lib64:ro` | 64-bit shared libraries |
 | `/opt` | `/host/opt:ro` | Tool cache (Python, Node, Go) |
+| `/sys` | `/host/sys:ro` | Kernel sysfs |
+| `/dev` | `/host/dev:ro` | Device nodes (`/dev/null` is re-added read-write, see below) |
 | `/etc/ssl` | `/host/etc/ssl:ro` | SSL certificates |
 | `/etc/ca-certificates` | `/host/etc/ca-certificates:ro` | CA certificates |
-| `/etc/passwd` | `/host/etc/passwd:ro` | User lookup |
-| `/etc/group` | `/host/etc/group:ro` | Group lookup |
+| `/etc/pki/ca-trust/extracted` | `/host/etc/pki/ca-trust/extracted:ro` | RHEL/Amazon Linux extracted CA bundle roots (mounted only when the host path exists) |
+| `/etc/pki/tls/certs` | `/host/etc/pki/tls/certs:ro` | RHEL/Amazon Linux CA certificate directory (mounted only when the host path exists) |
+| `/etc/alternatives` | `/host/etc/alternatives:ro` | Alternatives symlinks |
+| `/etc/ld.so.cache` | `/host/etc/ld.so.cache:ro` | Dynamic linker cache |
+| `/etc/nsswitch.conf` | `/host/etc/nsswitch.conf:ro` | Name service switch config |
+
+The system and `/etc` lists come from the central policy in
+[`sandbox-mount-policy.json`](../src/config/sandbox-mount-policy.json) (see
+[Sandbox Mount Policy](mount-policy.md)); mounts are built in
+[`system-mounts.ts`](../src/services/agent-volumes/system-mounts.ts) and
+[`etc-mounts.ts`](../src/services/agent-volumes/etc-mounts.ts).
+
+### Additional Identity and Generated Mounts
+
+These mounts are added separately from the central mount policy in non-sysroot
+Compose mode. Sysroot-stage mode provides its own `/etc` contents.
+
+| Source | Container Path | Purpose |
+|--------|----------------|---------|
+| `/etc/passwd` and `/etc/group` (or staged/synthesized identity files in DinD) | `/host/etc/passwd:ro` and `/host/etc/group:ro` | User and group lookup; added by [`etc-mounts.ts`](../src/services/agent-volumes/etc-mounts.ts) |
+| Generated chroot hosts file | `/host/etc/hosts:ro` | Host entries plus applicable allowed-domain and internal-service entries; generated by [`hosts-file.ts`](../src/services/agent-volumes/hosts-file.ts) |
+
+The generated hosts file is mounted by the volume builder for non-sysroot
+Compose runs; sysroot-stage mode uses the sysroot's `/etc/hosts`.
+
+When the runner tool cache resolves to an existing directory (from
+`config.runnerToolCachePath`, `RUNNER_TOOL_CACHE`, or `~/work/_tool`, in that
+order), it is also bound read-only at its host path under `/host`
+(`/host<toolcache>:ro`); see
+[`runner-tool-cache.ts`](../src/runner-tool-cache.ts) and
+[`home-strategy.ts`](../src/services/agent-volumes/home-strategy.ts).
+
+When `chroot.binariesSourcePath` is set in stdin config, AWF also mounts:
+
+| Host Path | Container Path | Purpose |
+|-----------|----------------|---------|
+| `chroot.binariesSourcePath` | `/host/tmp/awf-runner-bin:ro` | Overlay runner-installed binaries in chroot PATH (prepended as `/tmp/awf-runner-bin`) |
 
 **Note:** As of v0.13.13, `/proc` is no longer bind-mounted. Instead, a fresh container-scoped procfs is mounted at `/host/proc` during entrypoint initialization. This provides dynamic `/proc/self/exe` resolution required by Java and .NET runtimes.
+
+**System CA Bundle Detection:** The entrypoint automatically detects the host system CA bundle from common locations (Debian/Ubuntu `/etc/ssl/certs/ca-certificates.crt`, RHEL/Amazon Linux `/etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem`, `/etc/pki/tls/certs/ca-bundle.crt`, `/etc/pki/tls/cert.pem`, macOS `/etc/ssl/cert.pem`). If the bundle is not already accessible in the chroot via the mounted CA paths, it is copied to `/run/awf-lib/system-ca-certificates.crt` and `SSL_CERT_FILE`, `NODE_EXTRA_CA_CERTS`, `REQUESTS_CA_BUNDLE`, `CURL_CA_BUNDLE`, and `GIT_SSL_CAINFO` are set to point at it.
 
 ### Read-Write Mounts
 
 | Host Path | Container Path | Purpose |
 |-----------|----------------|---------|
-| `$HOME` | `$HOME:rw` | User's home directory |
-| `/tmp` | `/host/tmp:rw` | Temporary files |
+| Workspace directory | `/host<workspace>:rw` (also at its direct path) | Project files |
+| Empty chroot home (`<workDir>-chroot-home`) | `/host$HOME:rw` | Empty writable home; the real `$HOME` is **not** mounted |
+| `$HOME/<tool dir>` | `/host$HOME/<tool dir>:rw` | Allowlisted tool dirs (`.cache`, `.config`, `.local/{bin,lib,lib64,share,pipx}`, `.azure`, `.anthropic`, `.claude`, `.cargo`, `.rustup`, `.npm`, `.nvm`; `.gemini` only when a Gemini/Google API key is set) |
+| `$HOME/.copilot` | `/host$HOME/.copilot:rw` | Host bind only when the directory exists and is readable/writable; session-state and logs are separately overlaid from AWF's work directory |
+| Private tmpfs | `/tmp:rw` and `/host/tmp:rw` | Isolated temporary files; host `/tmp` is not shared |
+| `/tmp/gh-aw` | `/tmp/gh-aw:rw` and `/host/tmp/gh-aw:rw` | Narrow host handoff; do not place privileged host IPC here |
+| `/dev/null` | `/host/dev/null:rw` | Lets chrooted tools write to `/dev/null` |
+
+Known credential files inside the mounted tool dirs are masked with
+`/dev/null` overlays; see [Sandbox Mount Policy](mount-policy.md) and
+[Selective Mounting](selective-mounting.md).
 
 ### Hidden Paths (Security)
 
 | Host Path | Mount Target | Purpose |
 |-----------|--------------|---------|
-| `/var/run/docker.sock` | `/dev/null` | Prevents firewall bypass via `docker run` |
-| `/run/docker.sock` | `/dev/null` | Prevents firewall bypass |
+| `/dev/null` | `/host/var/run/docker.sock:ro` | Prevents firewall bypass via `docker run` |
+| `/dev/null` | `/host/run/docker.sock:ro` | Prevents firewall bypass |
+
+With `--enable-dind` the socket is mounted read-write instead.
 
 ## Security Model
 
@@ -266,19 +307,19 @@ Linux namespaces operate independently:
 
 | Risk | Severity | Description | Mitigation |
 |------|----------|-------------|------------|
-| Host file access | HIGH | `$HOME` is read-write | CI/CD secrets should use env vars, not files |
+| Host file access | MEDIUM | Allowlisted `$HOME` tool dirs and the workspace are read-write | CI/CD secrets should use env vars, not files |
 | DNS override | LOW | Host's `/etc/resolv.conf` temporarily modified | Backup created, restored on exit |
 | /dev visibility | LOW | Device nodes visible | Read-only, cannot create new devices |
 
 ### Host File Access
 
-With chroot mode, the agent can read/write to the user's home directory:
+With chroot mode, the real `$HOME` is not mounted; the agent sees an empty home plus the allowlisted tool dirs (known credential files inside them are masked):
 
 | Path | Access | Risk |
 |------|--------|------|
-| `$HOME/.ssh/*` | READ/WRITE | SSH keys accessible |
-| `$HOME/.aws/*` | READ/WRITE | AWS credentials accessible |
-| `$HOME/.config/*` | READ/WRITE | Various configs |
+| `$HOME/.ssh/*` | Not mounted | Not exposed |
+| `$HOME/.aws/*` | Not mounted | Not exposed |
+| `$HOME/.config/*` | READ/WRITE | Unrecognized secrets here can remain reachable |
 | `/etc/passwd` | READ | User enumeration |
 | `/usr/bin/*` | READ | System binaries |
 
@@ -308,10 +349,14 @@ sudo mv /etc/resolv.conf.awf-backup-* /etc/resolv.conf
 
 | Requirement | Description |
 |-------------|-------------|
+| glibc-based host userspace | Required for chroot execution chain (`capsh` + `bash`) |
 | `capsh` | Must be installed on host (usually in `libcap2-bin` package) |
-| User by UID | Host user must exist in `/etc/passwd` |
+| `/bin/bash` | Must exist and be executable on host |
+| User by UID | Host user should exist in `/etc/passwd` (auto-synthesized in DinD mode if missing) |
 | Docker | Standard Docker requirement |
 | sudo | Required for iptables manipulation |
+
+**Important:** Alpine/musl daemon hosts are not currently supported in chroot mode. AWF now fails fast with a clear startup error when musl/Alpine is detected under `/host`.
 
 ### Installing capsh
 
@@ -333,6 +378,47 @@ sudo dnf install libcap
 ```
 
 **Fix**: Install the `libcap2-bin` package on the host.
+
+### Error: Alpine/musl host detected
+
+```
+[entrypoint][ERROR] AWF chroot mode requires a glibc-based daemon host ...
+```
+
+**Cause**: The Docker daemon host filesystem mounted at `/host` is Alpine/musl-based. Chroot mode currently expects glibc-compatible host binaries for `capsh` and `/bin/bash`.
+
+**Fix**: Run AWF on a glibc-based daemon host (for example Ubuntu/Debian/RHEL-family).
+
+### DinD Identity Synthesis
+
+In ARC (Actions Runner Controller) environments using the DinD (Docker-in-Docker) sidecar pattern, the Docker daemon's filesystem is separate from the runner's. This means `/etc/passwd` and `/etc/group` may not exist or may not contain the runner's UID/GID.
+
+AWF handles this automatically at two layers:
+
+1. **Mount staging** (`etc-mounts.ts`): When `--docker-host-path-prefix` uses a `/tmp/...` prefix (the DinD staging path) and `/etc/passwd` or `/etc/group` cannot be staged from the runner, AWF synthesizes minimal identity files containing `root` and a `runner` entry matching the host UID/GID. If staging succeeds but the staged files are missing the runner UID/GID, AWF supplements them before mounting.
+
+2. **Runtime fallback** (`entrypoint.sh`): If `getent passwd $UID` fails inside the chroot (user not found), the entrypoint attempts to synthesize `/etc/passwd` and `/etc/group` entries. If `/host/etc` is read-only (e.g. ARC/DinD with a tmpfs-backed daemon root), it copies the existing file to `/tmp/awf-etc/`, appends the synthesized entry, and bind-mounts the result over the read-only original. This requires `CAP_SYS_ADMIN`, which is still held at entrypoint time and is dropped by `capsh` before user code runs. If even the bind-mount fails, it falls back to running with numeric `UID:GID` directly.
+
+No configuration is required — synthesis is triggered automatically when user lookup fails.
+
+### Chroot Identity Override (ARC/DinD)
+
+On split-filesystem ARC/DinD runners, you can explicitly override chroot identity values via stdin config:
+
+```json
+{
+  "chroot": {
+    "identity": {
+      "home": "/tmp/gh-aw/home",
+      "user": "runner",
+      "uid": 1001,
+      "gid": 1001
+    }
+  }
+}
+```
+
+AWF forwards these values to the agent entrypoint and applies them **after** `chroot /host`, overriding default `HOME`, `USER`, and `LOGNAME` values for the chrooted command runtime.
 
 ### Error: Working directory does not exist
 
@@ -363,7 +449,7 @@ Chroot doesn't affect network isolation. If requests fail:
 ### Option A: Chroot Mode (Current)
 
 ```bash
-sudo awf --enable-chroot --allow-domains api.github.com \
+sudo awf --allow-domains api.github.com \
   -- python3 script.py
 ```
 

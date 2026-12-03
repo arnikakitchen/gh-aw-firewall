@@ -2,10 +2,7 @@ import * as fs from 'fs';
 import * as path from 'path';
 import * as os from 'os';
 import execa from 'execa';
-import { parseUrlPatterns, generateSessionCa, initSslDb, isOpenSslAvailable } from './ssl-bump';
-
-// Pattern constant for the safer URL character class (matches the implementation)
-const URL_CHAR_PATTERN = '[^\\s]*';
+import { generateSessionCa, initSslDb, isOpenSslAvailable, cleanupSslKeyMaterial, unmountSslTmpfs } from './ssl-bump';
 
 // Mock execa for testing OpenSSL operations
 jest.mock('execa');
@@ -17,6 +14,10 @@ const mockExeca = execa as unknown as jest.Mock;
 beforeEach(() => {
   mockExeca.mockReset();
   mockExeca.mockImplementation((cmd: string, args: string[]) => {
+    if (cmd === 'mount' || cmd === 'umount') {
+      // tmpfs mount/unmount - fail gracefully in tests (no root privileges)
+      return Promise.reject(new Error('mount not available in test'));
+    }
     if (cmd === 'openssl') {
       if (args[0] === 'version') {
         return Promise.resolve({ stdout: 'OpenSSL 3.0.0 7 Sep 2021' });
@@ -49,71 +50,6 @@ beforeEach(() => {
 });
 
 describe('SSL Bump', () => {
-  describe('parseUrlPatterns', () => {
-    it('should escape regex special characters except wildcards', () => {
-      const patterns = parseUrlPatterns(['https://github.com/user']);
-      expect(patterns).toEqual(['^https://github\\.com/user$']);
-    });
-
-    it('should convert * wildcard to safe regex pattern', () => {
-      const patterns = parseUrlPatterns(['https://github.com/myorg/*']);
-      expect(patterns).toEqual([`^https://github\\.com/myorg/${URL_CHAR_PATTERN}`]);
-    });
-
-    it('should handle multiple wildcards', () => {
-      const patterns = parseUrlPatterns(['https://api-*.example.com/*']);
-      expect(patterns).toEqual([`^https://api-${URL_CHAR_PATTERN}\\.example\\.com/${URL_CHAR_PATTERN}`]);
-    });
-
-    it('should remove trailing slash for consistency', () => {
-      const patterns = parseUrlPatterns(['https://github.com/']);
-      expect(patterns).toEqual(['^https://github\\.com$']);
-    });
-
-    it('should handle exact match patterns', () => {
-      const patterns = parseUrlPatterns(['https://api.example.com/v1/users']);
-      expect(patterns).toEqual(['^https://api\\.example\\.com/v1/users$']);
-    });
-
-    it('should handle query parameters', () => {
-      const patterns = parseUrlPatterns(['https://api.example.com/v1?key=value']);
-      expect(patterns).toEqual(['^https://api\\.example\\.com/v1\\?key=value$']);
-    });
-
-    it('should escape dots in domain names', () => {
-      const patterns = parseUrlPatterns(['https://sub.domain.example.com/path']);
-      expect(patterns).toEqual(['^https://sub\\.domain\\.example\\.com/path$']);
-    });
-
-    it('should handle multiple patterns', () => {
-      const patterns = parseUrlPatterns([
-        'https://github.com/myorg/*',
-        'https://api.example.com/v1/*',
-      ]);
-      expect(patterns).toHaveLength(2);
-      expect(patterns[0]).toBe(`^https://github\\.com/myorg/${URL_CHAR_PATTERN}`);
-      expect(patterns[1]).toBe(`^https://api\\.example\\.com/v1/${URL_CHAR_PATTERN}`);
-    });
-
-    it('should handle empty array', () => {
-      const patterns = parseUrlPatterns([]);
-      expect(patterns).toEqual([]);
-    });
-
-    it('should anchor patterns correctly for exact matches', () => {
-      const patterns = parseUrlPatterns(['https://github.com/exact']);
-      // Should have both start and end anchors for exact matches
-      expect(patterns[0]).toBe('^https://github\\.com/exact$');
-    });
-
-    it('should not add end anchor for wildcard patterns', () => {
-      const patterns = parseUrlPatterns(['https://github.com/*']);
-      // Should only have start anchor for patterns ending with the URL char pattern
-      expect(patterns[0]).toBe(`^https://github\\.com/${URL_CHAR_PATTERN}`);
-      expect(patterns[0]).not.toContain('$');
-    });
-  });
-
   describe('generateSessionCa', () => {
     let tempDir: string;
 
@@ -169,12 +105,39 @@ describe('SSL Bump', () => {
     });
 
     it('should throw error when OpenSSL command fails', async () => {
-      mockExeca.mockImplementationOnce(() => {
+      mockExeca.mockImplementation((cmd: string) => {
+        if (cmd === 'mount') {
+          return Promise.reject(new Error('mount not available'));
+        }
         return Promise.reject(new Error('OpenSSL not found'));
       });
 
       await expect(generateSessionCa({ workDir: tempDir })).rejects.toThrow(
         'Failed to generate SSL Bump CA: OpenSSL not found'
+      );
+    });
+
+    it('should attempt tmpfs mount for ssl directory', async () => {
+      await generateSessionCa({ workDir: tempDir });
+
+      // Verify mount was attempted
+      expect(mockExeca).toHaveBeenCalledWith(
+        'mount',
+        expect.arrayContaining(['-t', 'tmpfs', 'tmpfs']),
+      );
+    });
+
+    it('should handle non-Error throw from OpenSSL command', async () => {
+      mockExeca.mockImplementation((cmd: string) => {
+        if (cmd === 'mount') {
+          return Promise.reject(new Error('mount not available'));
+        }
+        // Reject with a string instead of an Error object
+        return Promise.reject('unexpected string rejection');
+      });
+
+      await expect(generateSessionCa({ workDir: tempDir })).rejects.toThrow(
+        'Failed to generate SSL Bump CA: unexpected string rejection'
       );
     });
   });
@@ -236,6 +199,67 @@ describe('SSL Bump', () => {
 
       expect(result).toBe(sslDbPath);
     });
+
+    it('should silently catch EEXIST when index.txt already exists', async () => {
+      // Pre-create the directory structure and files
+      const sslDbPath = path.join(tempDir, 'ssl_db');
+      fs.mkdirSync(path.join(sslDbPath, 'certs'), { recursive: true });
+      fs.writeFileSync(path.join(sslDbPath, 'index.txt'), 'existing');
+      fs.writeFileSync(path.join(sslDbPath, 'size'), '42\n');
+
+      // Should not throw — EEXIST is silently caught by the 'wx' flag handler
+      const result = await initSslDb(tempDir);
+      expect(result).toBe(sslDbPath);
+
+      // Verify existing content was preserved (not overwritten)
+      expect(fs.readFileSync(path.join(sslDbPath, 'index.txt'), 'utf-8')).toBe('existing');
+      expect(fs.readFileSync(path.join(sslDbPath, 'size'), 'utf-8')).toBe('42\n');
+    });
+
+    it('should re-throw non-EEXIST errors from writeFileSync', async () => {
+      // Create ssl_db directory, then make it read-only so writeFileSync fails with EACCES
+      const sslDbPath = path.join(tempDir, 'ssl_db');
+      fs.mkdirSync(path.join(sslDbPath, 'certs'), { recursive: true });
+      // Make ssl_db read-only so index.txt creation fails with EACCES
+      fs.chmodSync(sslDbPath, 0o555);
+
+      try {
+        await expect(initSslDb(tempDir)).rejects.toThrow(/EACCES/);
+      } finally {
+        // Restore permissions for cleanup
+        fs.chmodSync(sslDbPath, 0o700);
+      }
+    });
+
+    it('should re-throw non-EEXIST errors from size file writeFileSync', async () => {
+      // Create full structure with index.txt, then make dir read-only
+      // so only the size file creation fails
+      const sslDbPath = path.join(tempDir, 'ssl_db');
+      fs.mkdirSync(path.join(sslDbPath, 'certs'), { recursive: true });
+      // Pre-create index.txt so it hits EEXIST (silently caught), then
+      // size file creation will fail because dir is read-only
+      fs.writeFileSync(path.join(sslDbPath, 'index.txt'), '');
+      fs.chmodSync(sslDbPath, 0o555);
+
+      try {
+        await expect(initSslDb(tempDir)).rejects.toThrow(/EACCES/);
+      } finally {
+        fs.chmodSync(sslDbPath, 0o700);
+      }
+    });
+
+    it('should gracefully handle EPERM from chown (non-root)', async () => {
+      // initSslDb calls chownRecursive(sslDbPath, 13, 13) internally.
+      // When not running as root, chownSync throws EPERM which is caught.
+      // This test verifies the EPERM path completes successfully.
+      const result = await initSslDb(tempDir);
+      expect(result).toBe(path.join(tempDir, 'ssl_db'));
+      // Verify the ssl_db was fully created despite chown failure
+      expect(fs.existsSync(path.join(result, 'certs'))).toBe(true);
+      expect(fs.existsSync(path.join(result, 'index.txt'))).toBe(true);
+      expect(fs.existsSync(path.join(result, 'size'))).toBe(true);
+    });
+
   });
 
   describe('isOpenSslAvailable', () => {
@@ -251,6 +275,66 @@ describe('SSL Bump', () => {
 
       const result = await isOpenSslAvailable();
       expect(result).toBe(false);
+    });
+  });
+
+  describe('cleanupSslKeyMaterial', () => {
+    let tempDir: string;
+
+    beforeEach(() => {
+      tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ssl-cleanup-test-'));
+    });
+
+    afterEach(() => {
+      fs.rmSync(tempDir, { recursive: true, force: true });
+    });
+
+    it('should wipe all SSL files', () => {
+      const sslDir = path.join(tempDir, 'ssl');
+      fs.mkdirSync(sslDir, { mode: 0o700 });
+      fs.writeFileSync(path.join(sslDir, 'ca-key.pem'), 'PRIVATE KEY');
+      fs.writeFileSync(path.join(sslDir, 'ca-cert.pem'), 'CERTIFICATE');
+      fs.writeFileSync(path.join(sslDir, 'ca-cert.der'), 'DER CERT');
+
+      cleanupSslKeyMaterial(tempDir);
+
+      expect(fs.existsSync(path.join(sslDir, 'ca-key.pem'))).toBe(false);
+      expect(fs.existsSync(path.join(sslDir, 'ca-cert.pem'))).toBe(false);
+      expect(fs.existsSync(path.join(sslDir, 'ca-cert.der'))).toBe(false);
+    });
+
+    it('should wipe ssl_db certificate files', () => {
+      const sslDir = path.join(tempDir, 'ssl');
+      fs.mkdirSync(sslDir, { mode: 0o700 });
+      fs.writeFileSync(path.join(sslDir, 'ca-key.pem'), 'KEY');
+
+      const sslDbDir = path.join(tempDir, 'ssl_db');
+      const certsDir = path.join(sslDbDir, 'certs');
+      fs.mkdirSync(certsDir, { recursive: true });
+      fs.writeFileSync(path.join(certsDir, 'cert1.pem'), 'CERT1');
+      fs.writeFileSync(path.join(certsDir, 'cert2.pem'), 'CERT2');
+
+      cleanupSslKeyMaterial(tempDir);
+
+      expect(fs.existsSync(path.join(certsDir, 'cert1.pem'))).toBe(false);
+      expect(fs.existsSync(path.join(certsDir, 'cert2.pem'))).toBe(false);
+    });
+
+    it('should handle missing ssl directory gracefully', () => {
+      expect(() => cleanupSslKeyMaterial(tempDir)).not.toThrow();
+    });
+  });
+
+  describe('unmountSslTmpfs', () => {
+    it('should call umount on the ssl directory', async () => {
+      mockExeca.mockResolvedValueOnce({ stdout: '', stderr: '' });
+      await unmountSslTmpfs('/tmp/test-ssl');
+      expect(mockExeca).toHaveBeenCalledWith('umount', ['/tmp/test-ssl']);
+    });
+
+    it('should handle umount failure gracefully', async () => {
+      mockExeca.mockRejectedValueOnce(new Error('not mounted'));
+      await expect(unmountSslTmpfs('/tmp/test-ssl')).resolves.not.toThrow();
     });
   });
 });

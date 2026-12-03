@@ -1,17 +1,15 @@
 ---
-description: Smoke test workflow that validates the --enable-chroot feature by testing host binary access and comparing versions
+description: Smoke test workflow that validates the feature by testing host binary access and comparing versions
 on:
+  roles: all
   workflow_dispatch:
-  pull_request:
-    types: [opened, synchronize, reopened]
-    paths:
-      - 'src/**'
-      - 'containers/**'
-      - 'package.json'
-      - '.github/workflows/smoke-chroot.md'
+  label_command:
+    name: ready-for-aw
+    events: [pull_request]
+    remove_label: false
   reaction: "rocket"
-roles: all
 permissions:
+  copilot-requests: write
   contents: read
   issues: read
   pull-requests: read
@@ -19,33 +17,38 @@ permissions:
 name: Smoke Chroot
 engine:
   id: copilot
-strict: true
+  version: 1.0.101
+  checksums-sha256: 018625eac68670d66ede904b9b82cdcd6ab8f87ba20e6e1fbdf0b62c8295d5be
+sandbox:
+  agent:
+    id: awf
+strict: false
 network:
   allowed:
     - defaults
     - github
-sandbox:
-  mcp:
-    container: "ghcr.io/github/gh-aw-mcpg"
 tools:
   github:
+    mode: gh-proxy
     toolsets: [repos, pull_requests]
   bash:
     - "*"
 safe-outputs:
+    threat-detection:
+      enabled: false
     add-comment:
       hide-older-comments: true
     add-labels:
       allowed: [smoke-chroot]
     messages:
       footer: "> Tested by [{workflow_name}]({run_url})"
-      run-started: "**Testing chroot feature** [{workflow_name}]({run_url}) is validating --enable-chroot functionality..."
+      run-started: "**Testing chroot feature** [{workflow_name}]({run_url}) is validating functionality..."
       run-success: "**Chroot tests passed!** [{workflow_name}]({run_url}) - All security and functionality tests succeeded."
       run-failure: "**Chroot tests failed** [{workflow_name}]({run_url}) {status} - See logs for details."
 timeout-minutes: 20
 steps:
   - name: Setup Go
-    uses: actions/setup-go@0aaccfd150d50ccaeb58ebd88d36e91967a5f35b
+    uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5  # v7.1.0
     with:
       go-version: '1.22'
   - name: Capture host versions for verification
@@ -59,7 +62,20 @@ steps:
       } > /tmp/gh-aw/chroot-test/host-versions.env
       cat /tmp/gh-aw/chroot-test/host-versions.env
   - name: Install awf dependencies
-    run: npm ci
+    run: |
+      max_attempts=3
+      for attempt in $(seq 1 "$max_attempts"); do
+        if npm ci; then
+          break
+        fi
+        if [ "$attempt" -eq "$max_attempts" ]; then
+          echo "npm ci failed after $max_attempts attempts"
+          exit 1
+        fi
+        delay=$((attempt * 10))
+        echo "npm ci failed (attempt $attempt/$max_attempts); retrying in ${delay}s"
+        sleep "$delay"
+      done
   - name: Build awf
     run: npm run build
   - name: Install awf binary (local)
@@ -85,15 +101,15 @@ steps:
 
       # Test Python version in chroot
       echo "Testing Python..."
-      CHROOT_PYTHON=$(sudo -E awf --enable-chroot --skip-pull --allow-domains localhost -- python3 --version 2>&1 | grep -oP 'Python \d+\.\d+\.\d+' | head -1) || CHROOT_PYTHON="FAILED"
+      CHROOT_PYTHON=$(awf --build-local --allow-domains localhost -- python3 --version 2>&1 | grep -oP 'Python \d+\.\d+\.\d+' | head -1) || CHROOT_PYTHON="FAILED"
 
       # Test Node version in chroot
       echo "Testing Node..."
-      CHROOT_NODE=$(sudo -E awf --enable-chroot --skip-pull --allow-domains localhost -- node --version 2>&1 | grep -oP 'v\d+\.\d+\.\d+' | head -1) || CHROOT_NODE="FAILED"
+      CHROOT_NODE=$(awf --build-local --allow-domains localhost -- node --version 2>&1 | grep -oP 'v\d+\.\d+\.\d+' | head -1) || CHROOT_NODE="FAILED"
 
       # Test Go version in chroot
       echo "Testing Go..."
-      CHROOT_GO=$(sudo -E awf --enable-chroot --skip-pull --allow-domains localhost -- go version 2>&1 | grep -oP 'go\d+\.\d+(\.\d+)?' | head -1) || CHROOT_GO="FAILED"
+      CHROOT_GO=$(awf --build-local --allow-domains localhost -- go version 2>&1 | grep -oP 'go\d+\.\d+(\.\d+)?' | head -1) || CHROOT_GO="FAILED"
 
       # Save chroot versions
       {
@@ -152,15 +168,17 @@ steps:
   - name: Cleanup test containers
     if: always()
     run: |
-      ./scripts/ci/cleanup.sh || true
+      docker rm -f awf-squid awf-agent awf-iptables-init awf-api-proxy awf-cli-proxy awf-cli-proxy-mcpg || true
+      docker network rm awf-net || true
   - name: Ensure .copilot directory permissions
     run: |
       mkdir -p /home/runner/.copilot
       sudo chown -R runner:runner /home/runner/.copilot
 post-steps:
   - name: Validate safe outputs were invoked
+    env:
+      OUTPUTS_FILE: ${{ steps.set-runtime-paths.outputs.GH_AW_SAFE_OUTPUTS }}
     run: |
-      OUTPUTS_FILE="${GH_AW_SAFE_OUTPUTS:-/opt/gh-aw/safeoutputs/outputs.jsonl}"
       if [ ! -s "$OUTPUTS_FILE" ]; then
         echo "::error::No safe outputs were invoked. Smoke tests require the agent to call safe output tools."
         exit 1

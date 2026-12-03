@@ -11,7 +11,7 @@ import { AggregatedStats, DomainStats } from './log-aggregator';
  * @param stats - Aggregated statistics
  * @returns JSON string
  */
-export function formatStatsJson(stats: AggregatedStats): string {
+function formatStatsJson(stats: AggregatedStats): string {
   // Convert Map to object for JSON serialization
   const byDomain: Record<string, Omit<DomainStats, 'domain'>> = {};
   for (const [domain, domainStats] of stats.byDomain) {
@@ -22,7 +22,7 @@ export function formatStatsJson(stats: AggregatedStats): string {
     };
   }
 
-  const output = {
+  const output: Record<string, unknown> = {
     totalRequests: stats.totalRequests,
     allowedRequests: stats.allowedRequests,
     deniedRequests: stats.deniedRequests,
@@ -31,7 +31,18 @@ export function formatStatsJson(stats: AggregatedStats): string {
     byDomain,
   };
 
+  if (stats.byRule) {
+    output.byRule = stats.byRule;
+  }
+  if (stats.startupDiagnostics) {
+    output.startupDiagnostics = stats.startupDiagnostics;
+  }
+
   return JSON.stringify(output, null, 2);
+}
+
+function formatStartupDiagnosticLine(timestamp: string, phase: string, message: string): string {
+  return `${timestamp} ${phase}: ${message}`;
 }
 
 /**
@@ -40,7 +51,7 @@ export function formatStatsJson(stats: AggregatedStats): string {
  * @param stats - Aggregated statistics
  * @returns Markdown string
  */
-export function formatStatsMarkdown(stats: AggregatedStats): string {
+function formatStatsMarkdown(stats: AggregatedStats): string {
   const lines: string[] = [];
 
   // Summary line
@@ -87,6 +98,30 @@ export function formatStatsMarkdown(stats: AggregatedStats): string {
     lines.push('No firewall activity detected.');
   }
 
+  if (stats.startupDiagnostics && stats.startupDiagnostics.length > 0) {
+    lines.push('');
+    lines.push('⚠️ AWF startup diagnostics were captured before Squid emitted access.log:');
+    for (const diagnostic of stats.startupDiagnostics) {
+      lines.push(`- ${formatStartupDiagnosticLine(diagnostic.timestamp, diagnostic.phase, diagnostic.message)}`);
+    }
+  }
+
+  // Policy rules section (when available)
+  if (stats.byRule && stats.byRule.length > 0) {
+    lines.push('');
+    lines.push('<details>');
+    lines.push('<summary>Policy Rules</summary>\n');
+    lines.push('| Rule | Action | Hits | Description |');
+    lines.push('|------|--------|------|-------------|');
+
+    for (const rule of stats.byRule) {
+      const actionEmoji = rule.action === 'allow' ? '✅' : '🚫';
+      lines.push(`| ${rule.ruleId} | ${actionEmoji} ${rule.action} | ${rule.hits} | ${rule.description} |`);
+    }
+
+    lines.push('\n</details>');
+  }
+
   lines.push('\n</details>\n');
 
   return lines.join('\n');
@@ -99,7 +134,7 @@ export function formatStatsMarkdown(stats: AggregatedStats): string {
  * @param colorize - Whether to use colors (default: true)
  * @returns Formatted string
  */
-export function formatStatsPretty(
+function formatStatsPretty(
   stats: AggregatedStats,
   colorize: boolean = true
 ): string {
@@ -141,6 +176,14 @@ export function formatStatsPretty(
     lines.push(c.gray(`Time Range: ${startDate.toISOString()} - ${endDate.toISOString()}`));
   }
 
+  if (stats.startupDiagnostics && stats.startupDiagnostics.length > 0) {
+    lines.push('');
+    lines.push(c.bold('Startup Diagnostics:'));
+    for (const diagnostic of stats.startupDiagnostics) {
+      lines.push(`  ${formatStartupDiagnosticLine(diagnostic.timestamp, diagnostic.phase, diagnostic.message)}`);
+    }
+  }
+
   // Domain breakdown
   if (stats.uniqueDomains > 0) {
     lines.push('');
@@ -165,6 +208,19 @@ export function formatStatsPretty(
           : c.gray(`${domainStats.denied} denied`);
       lines.push(`  ${padded}${allowedStr}, ${deniedStr}`);
     }
+  }
+
+  // Policy rules section
+  if (stats.byRule && stats.byRule.length > 0) {
+    lines.push(c.bold('Policy Rules:'));
+    const maxIdLen = Math.max(...stats.byRule.map(r => r.ruleId.length));
+    for (const rule of stats.byRule) {
+      const paddedId = rule.ruleId.padEnd(maxIdLen + 2);
+      const actionStr = rule.action === 'allow' ? c.green(rule.action) : c.red(rule.action);
+      const hitsStr = rule.hits > 0 ? String(rule.hits) : c.gray('0');
+      lines.push(`  ${paddedId}${actionStr}  ${hitsStr} hits  ${c.gray(rule.description)}`);
+    }
+    lines.push('');
   }
 
   lines.push('');
